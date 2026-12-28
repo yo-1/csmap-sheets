@@ -1063,3 +1063,6 @@ v0.12.2 公開整合記録（2026-10-17 05:11 JST）
 - Flake8/Bandit指摘0、compileall成功。Drive元ZIP未取得、入力は
   報告の幾何条件から再構成し原本一致とはしない。Windows3.44.13正式受入は未実施。
 - 詳細: docs/validation/codex-to-gpt_20261024_CSMapSheets_T3細片マスク修正_報告.md。
+
+2026-12-28 補間半径 auto/manual 改修（未リリース）
+Linux QGIS 3.40.6 / GDAL 3.10.3 / Python 3.13.5 / NumPy 2.2.4 / SciPy 1.15.3。standalone offscreen全256件：253成功、3スキップ、失敗0。新規通常ダイアログ、旧履歴、外部プロファイルの実効値、旧JSONとPDAL writer/halo設定を確認。スキップ：PDAL実点群2件、WEBPドライバなし分岐1件。3.44 Windows、Qt6、実PDAL、QFieldは未確認。

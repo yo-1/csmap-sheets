@@ -61,6 +61,43 @@ class QgisTests(unittest.TestCase):
             wrapper.setValue("")
             self.assertIsNone(wrapper.value())
 
+    def test_point_radius_new_dialog_vs_legacy_api(self):
+        from csmap_sheets.algorithm import CSMapAlgorithm
+
+        alg = CSMapAlgorithm()
+        alg.initAlgorithm()
+        context = QgsProcessingContext()
+        self.assertEqual(alg.parameterAsEnum({}, "POINT_RADIUS_MODE", context), 1)
+        dialog = alg.createCustomParametersWidget()
+        wrappers = dialog.mainWidget().wrappers
+        mode = wrappers["POINT_RADIUS_MODE"]
+        self.assertEqual(mode.value(), 0)
+        dialog.setParameters({"INPUT_TYPE": 3, "CELL": 5.0, "POINT_RADIUS_MODE": 0})
+        mode._refresh_radius()
+        self.assertIn("7.07107", mode.label.text())
+        wrappers["PROFILE"].setParameterValue(2, context)
+        mode._refresh_radius()
+        self.assertIn("2.82843", mode.label.text())
+        # Restoring legacy history must not inherit the fresh dialog's auto mode.
+        dialog.setParameters({"POINT_RADIUS": 3.5})
+        mode._refresh_radius()
+        self.assertIn("手動 3.5 m", mode.label.text())
+        self.assertEqual(mode.value(), 1)
+        import tempfile
+        from pathlib import Path
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            path.write_text(json.dumps({"cell_size": 5.0, "point_radius_mode": "auto"}))
+            dialog.setParameters({"PROFILE": 4, "PROFILE_FILE": str(path),
+                                  "POINT_RADIUS_MODE": 1})
+            mode._refresh_radius()
+            self.assertIn("自動 7.07107 m", mode.label.text())
+            path.write_text(json.dumps({"point_radius": 4.0}))
+            mode._refresh_radius()
+            self.assertIn("手動 4 m", mode.label.text())
+        dialog.close()
+
     def test_sheet_index_style_on_first_and_repeated_load(self):
         import tempfile
         from pathlib import Path

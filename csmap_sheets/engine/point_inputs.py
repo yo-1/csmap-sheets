@@ -10,9 +10,9 @@ import subprocess  # nosec B404: PDAL CLI requires an external process
 import time
 
 try:
-    from .input_sources import cancelled, say, crs_of, text_rows, NODATA
+    from .input_sources import cancelled, say, crs_of, text_rows, NODATA, point_radius_record
 except ImportError:
-    from input_sources import cancelled, say, crs_of, text_rows, NODATA
+    from input_sources import cancelled, say, crs_of, text_rows, NODATA, point_radius_record
 
 
 def executable(c):
@@ -223,18 +223,22 @@ def inspect_sources(c, work, exe, osr, feedback):
     return records, staged
 
 
+def point_halo(c):
+    cell = c["cell_size"]
+    radius = point_radius_record(c)["effective_radius_m"]
+    extra = 2 * c["smrf_window"] if (
+        c["input_type"] == "lidar" and c["lidar_mode"] == "auto"
+    ) else 0
+    return math.ceil((radius + extra) / cell) + 2
+
+
 def build_pipeline(records, bounds, c, destination, classified_path=None):
     'Explicit tags keep independent read' \
         'er branches from inheriting each ot' \
         'her.'
     cell = c["cell_size"]
     auto = c["input_type"] == "lidar" and c["lidar_mode"] == "auto"
-    halo = (
-        math.ceil(
-            (c["point_radius"] + (2 * c["smrf_window"] if auto else 0)) / cell
-        )
-        + 2
-    )
+    halo = point_halo(c)
     west, south, east, north = bounds
     extended = (
         west - halo * cell,
@@ -352,7 +356,7 @@ def build_pipeline(records, bounds, c, destination, classified_path=None):
             origin_y=extended[1],
             width=round((east - west) / cell) + 2 * halo,
             height=round((north - south) / cell) + 2 * halo,
-            radius=c["point_radius"],
+            radius=point_radius_record(c)["effective_radius_m"],
             output_type=c["point_method"],
             window_size=0,
             nodata=NODATA,
@@ -408,12 +412,7 @@ def points_to_rasters(c, work, gdal, osr, feedback=None):
             "ells"
         )
     auto = c["input_type"] == "lidar" and c["lidar_mode"] == "auto"
-    buffer = (
-        math.ceil(
-            (c["point_radius"] + (2 * c["smrf_window"] if auto else 0)) / cell
-        )
-        + 2
-    ) * cell
+    buffer = point_halo(c) * cell
     if (size + 2 * math.ceil(buffer / cell)) ** 2 > c["max_input_pixels"]:
         raise ValueError("Buffered point block exceeds max_input_pixels")
     outputs = []
@@ -600,7 +599,7 @@ def points_to_rasters(c, work, gdal, osr, feedback=None):
         if c["input_type"] == "lidar"
         else "text_ground_points",
         interpolation=c["point_method"],
-        radius_m=c["point_radius"],
+        radius_m=point_radius_record(c)["effective_radius_m"],
         fallback_fill=False,
         note="Auto-classified LAZ blocks contain "
         "overlapping buffers; inspect before"

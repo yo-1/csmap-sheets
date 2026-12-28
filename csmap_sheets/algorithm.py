@@ -129,6 +129,7 @@ PARAMETER_SECTIONS = {
         "GROUND_CLASSES",
         "PDAL",
         "POINT_METHOD",
+        "POINT_RADIUS_MODE",
         "POINT_RADIUS",
         "POINT_TILE",
         "AUTO_LIMIT",
@@ -282,6 +283,12 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             "MBTiles・GeoPackageへの格納は未対応です（フォルダーXYZのみ）。"
             "\nCopyright (C) 2026 Yoichi Wada. GNU GPL v3.0 only."
         )
+
+    def createCustomParametersWidget(self, parent=None):
+        # Standard dialog, with one compatibility hook for restored parameters.
+        from .profile_widget import RadiusAlgorithmDialog
+
+        return RadiusAlgorithmDialog(self, parent=parent)
 
     def initAlgorithm(self, config=None):
         self.addParameter(
@@ -437,10 +444,20 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
                 defaultValue=0,
             )
         )
+        radius_mode = QgsProcessingParameterEnum(
+            "POINT_RADIUS_MODE",
+            "点群DEMの補間半径の指定方式",
+            ["自動（出力セルサイズ×√2）", "手動"],
+            defaultValue=1,
+        )
+        radius_mode.setMetadata({"widget_wrapper": {
+            "class": "csmap_sheets.profile_widget.PointRadiusModeWidgetWrapper",
+        }})
+        self.addParameter(radius_mode)
         self.addParameter(
             QgsProcessingParameterNumber(
                 "POINT_RADIUS",
-                "点群DEMの補間半径（m、範囲外は欠測）",
+                "手動時の補間半径（m、半径内に有効点がないセルは欠測）",
                 QgsProcessingParameterNumber.Type.Double,
                 2.0,
                 minValue=0.01,
@@ -1317,6 +1334,9 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             pdal_path=self.parameterAsFile(parameters, "PDAL", context),
             point_method=["idw", "mean", "min"][
                 self.parameterAsEnum(parameters, "POINT_METHOD", context)
+            ],
+            point_radius_mode=["auto", "manual"][
+                self.parameterAsEnum(parameters, "POINT_RADIUS_MODE", context)
             ],
             point_radius=self.parameterAsDouble(
                 parameters, "POINT_RADIUS", context

@@ -39,6 +39,8 @@ from .input_sources import (
     validate_input,
     discover,
     prepare_inputs,
+    point_radius_record,
+    point_radius_summary,
 )
 
 VERSION = "0.14.0"
@@ -457,7 +459,7 @@ PROFILE_EXCLUDED = frozenset(
         "confirm_elevation_metres",
     }
 )
-PROFILE_SCHEMA = "csmap-settings-profile-v6"
+PROFILE_SCHEMA = "csmap-settings-profile-v7"
 
 
 def configuration_defaults():
@@ -542,6 +544,10 @@ def merge_settings_profile(data, current):
             if k not in PROFILE_EXCLUDED and k != "color_model"
         }
     )
+    if "point_radius_mode" not in saved:
+        # Pre-mode profiles must not inherit a new dialog's auto mode.
+        merged["point_radius_mode"] = "manual"
+        merged["point_radius"] = saved.get("point_radius", 2.0)
     return merged, saved
 
 
@@ -680,6 +686,7 @@ def validate_config(c, base_dir, feedback=None):
     for key in ("cell_size", "curvature_limit", "slope_max"):
         if not math.isfinite(c[key]) or c[key] <= 0:
             raise ValueError(f"{key} must be finite and positive")
+    point_radius_record(c)
     if c["sigma_unit"] not in SIGMA_UNITS:
         raise ValueError(f"sigma_unit must be one of {SIGMA_UNITS}")
     for key in ("sigma_m", "sigma_px"):
@@ -1439,6 +1446,7 @@ def run(c, feedback=None, profile_warnings=()):
         plugin_version=VERSION,
         algorithm_version=VERSION,
         rendering=rendering,
+        point_radius=point_radius_record(c),
         settings=c,
         sources=records,
         python=sys.version,
@@ -1458,6 +1466,7 @@ def run(c, feedback=None, profile_warnings=()):
 
     save()
     try:
+        report(feedback, point_radius_summary(c), 0)
         manifest["stage"] = "input_conversion"
         save()
         c, input_report = prepare_inputs(c, out / "input", gdal, osr, feedback)
