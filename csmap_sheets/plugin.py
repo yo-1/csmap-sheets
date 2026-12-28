@@ -32,6 +32,8 @@ class CSMapSheetsPlugin:
         self.iface = iface
         self.provider = None
         self.action = None
+        self.easy_action = None
+        self.easy_task = None
         self.wheel_guard = _WheelGuard()
 
     def initProcessing(self):
@@ -49,6 +51,61 @@ class CSMapSheetsPlugin:
         self.action.triggered.connect(self.open_dialog)
         self.iface.addPluginToRasterMenu("CS Map Sheets", self.action)
         self.iface.addToolBarIcon(self.action)
+        self.easy_action = QAction(
+            QIcon(str(Path(__file__).with_name("icon.svg"))),
+            "かんたん作成",
+            self.iface.mainWindow(),
+        )
+        self.easy_action.triggered.connect(self.open_easy_wizard)
+        self.iface.addPluginToRasterMenu("CS Map Sheets", self.easy_action)
+
+    def open_easy_wizard(self):
+        from qgis.PyQt.QtWidgets import QDialog, QMessageBox
+        from qgis.core import (
+            QgsProcessingAlgRunnerTask,
+            QgsProcessingFeedback,
+        )
+        from processing.gui.Postprocessing import handleAlgorithmResults
+        from processing.tools import dataobjects
+
+        from .easy_params import build_parameters
+        from .easy_wizard import EasyWizard
+
+        wizard = EasyWizard(self.iface.mainWindow())
+        if wizard.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            params = build_parameters(wizard.selection())
+        except ValueError as exc:
+            QMessageBox.warning(
+                self.iface.mainWindow(), "かんたん作成", str(exc)
+            )
+            return
+        alg = QgsApplication.processingRegistry().createAlgorithmById(
+            "csmapsheets:create"
+        )
+        feedback = QgsProcessingFeedback()
+        context = dataobjects.createContext(feedback)
+        task = QgsProcessingAlgRunnerTask(alg, params, context, feedback)
+
+        def on_executed(success, result):
+            if success:
+                handleAlgorithmResults(alg, context, feedback, params)
+                self.iface.messageBar().pushSuccess(
+                    "CS Map Sheets",
+                    "かんたん作成が終わりました: "
+                    + str(result.get("OUTPUT", "")),
+                )
+            else:
+                self.iface.messageBar().pushWarning(
+                    "CS Map Sheets",
+                    "かんたん作成に失敗しました。ログを確認してください。",
+                )
+
+        task.executed.connect(on_executed)
+        # タスク完了まで参照を保持する。
+        self.easy_task = task
+        QgsApplication.taskManager().addTask(task)
 
     def open_dialog(self):
         import processing
@@ -71,6 +128,12 @@ class CSMapSheetsPlugin:
         processing.execAlgorithmDialog("csmapsheets:create")
 
     def unload(self):
+        if self.easy_action is not None:
+            self.iface.removePluginRasterMenu(
+                "CS Map Sheets", self.easy_action
+            )
+            self.easy_action.deleteLater()
+            self.easy_action = None
         if self.action is not None:
             self.iface.removePluginRasterMenu("CS Map Sheets", self.action)
             self.iface.removeToolBarIcon(self.action)
