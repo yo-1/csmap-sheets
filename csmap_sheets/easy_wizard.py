@@ -1,0 +1,452 @@
+"""「かんたん作成」ウィザード画面。
+
+目的・入力形式・フォルダー・解像度・色調を順に聞き、最後の確認画面で
+判定した座標系・解像度・標高範囲・件数を見せてから、本体アルゴリズム
+（csmapsheets:create）を標準設定で実行するための選択を返す。
+Copyright (C) 2026 Yoichi Wada. GPL-3.0-only.
+"""
+
+import math
+
+from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QVBoxLayout,
+    QWizard,
+    QWizardPage,
+)
+
+from .easy_params import (
+    FORMATS, PURPOSES, RESOLUTION_PRESETS, TONES, zone_label,
+)
+from .easy_probe import probe_input
+
+
+def _radio_group(title, rows, default_key):
+    """(キー, 表示名, 説明...) の行からラジオボタンのグループを作る。"""
+    box = QGroupBox(title)
+    layout = QVBoxLayout(box)
+    group = QButtonGroup(box)
+    buttons = {}
+    for row in rows:
+        key, label = row[0], row[1]
+        button = QRadioButton(label, box)
+        button.setChecked(key == default_key)
+        group.addButton(button)
+        buttons[key] = button
+        layout.addWidget(button)
+        if len(row) > 2 and row[2]:
+            note = QLabel(row[2], box)
+            note.setWordWrap(True)
+            note.setIndent(22)
+            layout.addWidget(note)
+    return box, buttons
+
+
+def _selected(buttons):
+    for key, button in buttons.items():
+        if button.isChecked():
+            return key
+    return None
+
+
+def _folder_row(page, label):
+    layout = QHBoxLayout()
+    edit = QLineEdit(page)
+    edit.setPlaceholderText(label)
+    browse = QPushButton("参照…", page)
+
+    def choose():
+        folder = QFileDialog.getExistingDirectory(page, label, edit.text())
+        if folder:
+            edit.setText(folder)
+
+    browse.clicked.connect(choose)
+    layout.addWidget(edit, 1)
+    layout.addWidget(browse)
+    return layout, edit
+
+
+class _PurposePage(QWizardPage):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.setTitle("何をしたいですか")
+        layout = QVBoxLayout(self)
+        box, self.purpose_buttons = _radio_group(
+            "目的", PURPOSES, "view"
+        )
+        layout.addWidget(box)
+        box, self.format_buttons = _radio_group(
+            "入力ファイルの形式（入手元で選んでください）",
+            [(key, label, "") for key, label, _enum in FORMATS],
+            "gsi",
+        )
+        layout.addWidget(box)
+        layout.addStretch(1)
+
+
+class _InputPage(QWizardPage):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.wizard_ref = wizard
+        self.setTitle("入力データ")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("DEMが入ったフォルダー", self))
+        row, self.folder_edit = _folder_row(self, "DEMが入ったフォルダー")
+        layout.addLayout(row)
+
+        self.resolution_label = QLabel("入力DEMの解像度", self)
+        layout.addWidget(self.resolution_label)
+        res_row = QHBoxLayout()
+        self.resolution_combo = QComboBox(self)
+        for value in RESOLUTION_PRESETS:
+            self.resolution_combo.addItem("%gm" % value, value)
+        self.resolution_combo.setCurrentIndex(0)  # 0.5m
+        self.resolution_spin = QDoubleSpinBox(self)
+        self.resolution_spin.setRange(0.01, 100.0)
+        self.resolution_spin.setDecimals(3)
+        self.resolution_spin.setValue(0.5)
+        self.resolution_spin.setSuffix(" m")
+        self.resolution_combo.currentIndexChanged.connect(
+            self._resolution_preset_chosen
+        )
+        self.resolution_spin.valueChanged.connect(
+            self._resolution_value_changed
+        )
+        res_row.addWidget(self.resolution_combo)
+        res_row.addWidget(self.resolution_spin)
+        res_row.addStretch(1)
+        layout.addLayout(res_row)
+        self.output_note = QLabel(
+            "出力セルサイズは通常、入力DEMと同じです。", self
+        )
+        self.output_note.setWordWrap(True)
+        layout.addWidget(self.output_note)
+        self.output_override = QCheckBox("出力セルサイズを変更する", self)
+        layout.addWidget(self.output_override)
+        self.output_resolution_spin = QDoubleSpinBox(self)
+        self.output_resolution_spin.setRange(0.01, 100.0)
+        self.output_resolution_spin.setDecimals(3)
+        self.output_resolution_spin.setSuffix(" m")
+        self.output_resolution_spin.setValue(self.resolution_spin.value())
+        self.output_resolution_spin.setEnabled(False)
+        layout.addWidget(self.output_resolution_spin)
+        self.output_override.toggled.connect(self._output_override_changed)
+        self._last_format = None
+
+        # テキスト・森林成果のときだけ出す欄。
+        self.crs_box = QGroupBox("座標系（標高テキスト・森林航空レーザ成果）", self)
+        crs_layout = QVBoxLayout(self.crs_box)
+        zone_row = QHBoxLayout()
+        self.zone_combo = QComboBox(self.crs_box)
+        for zone in range(1, 20):
+            self.zone_combo.addItem(zone_label(zone), zone)
+        self.zone_combo.setCurrentIndex(8)  # 第IX系を初期表示にするだけ
+        self.datum_combo = QComboBox(self.crs_box)
+        self.datum_combo.addItem("JGD2011", "jgd2011")
+        self.datum_combo.addItem("JGD2000", "jgd2000")
+        zone_row.addWidget(self.zone_combo)
+        zone_row.addWidget(self.datum_combo)
+        zone_row.addStretch(1)
+        crs_layout.addLayout(zone_row)
+        axes_box, self.axes_buttons = _radio_group(
+            "座標列の順序（標高テキスト）",
+            (
+                ("north_east", "測量のX・Y（北方向、東方向）", ""),
+                ("east_north", "GISの東・北（経度、緯度）", ""),
+            ),
+            "north_east",
+        )
+        crs_layout.addWidget(axes_box)
+        layout.addWidget(self.crs_box)
+        layout.addStretch(1)
+
+    def _resolution_preset_chosen(self, index):
+        if index >= 0:
+            self.resolution_spin.setValue(
+                self.resolution_combo.currentData()
+            )
+
+    def _resolution_value_changed(self, value):
+        if hasattr(self, "output_override"):
+            if not self.output_override.isChecked():
+                self.output_resolution_spin.setValue(value)
+        for index in range(self.resolution_combo.count()):
+            if abs(self.resolution_combo.itemData(index) - value) < 1e-9:
+                self.resolution_combo.setCurrentIndex(index)
+                return
+        self.resolution_combo.setCurrentIndex(-1)
+
+    def _output_override_changed(self, checked):
+        self.output_resolution_spin.setEnabled(checked)
+        if not checked:
+            self.output_resolution_spin.setValue(self.resolution_spin.value())
+
+    def output_resolution(self):
+        if (self.wizard_ref.selected_format() != "lidar"
+                and self.output_override.isChecked()):
+            return self.output_resolution_spin.value()
+        return self.resolution_spin.value()
+
+    def initializePage(self):
+        fmt = self.wizard_ref.selected_format()
+        if self._last_format != fmt:
+            self.output_override.setChecked(False)
+            self._last_format = fmt
+        point = fmt == "lidar"
+        self.resolution_label.setText(
+            "出力の画素の大きさ" if point else "入力DEMの解像度"
+        )
+        self.output_note.setText(
+            "点群には入力セルサイズがありません。"
+            "作成するDEMのセルサイズを選びます。" if point else
+            "出力セルサイズは通常、入力DEMと同じです。"
+        )
+        self.output_override.setVisible(not point)
+        self.output_resolution_spin.setVisible(not point)
+        self.crs_box.setVisible(fmt in ("text", "forest"))
+
+    def validatePage(self):
+        if not self.folder_edit.text().strip():
+            QMessageBox.warning(
+                self, "かんたん作成", "DEMが入ったフォルダーを指定してください。"
+            )
+            return False
+        return True
+
+
+class _OutputPage(QWizardPage):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.setTitle("色調と出力先")
+        layout = QVBoxLayout(self)
+        box, self.tone_buttons = _radio_group("色調", TONES, "legacy")
+        layout.addWidget(box)
+        layout.addWidget(QLabel("出力先フォルダー", self))
+        row, self.folder_edit = _folder_row(self, "出力先フォルダー")
+        layout.addLayout(row)
+        note = QLabel(
+            "出力先の中に、実行ごとの新しいフォルダーを作って結果を入れます。",
+            self,
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addStretch(1)
+
+    def validatePage(self):
+        if not self.folder_edit.text().strip():
+            QMessageBox.warning(
+                self, "かんたん作成", "出力先フォルダーを指定してください。"
+            )
+            return False
+        return True
+
+
+class _ConfirmPage(QWizardPage):
+    def __init__(self, wizard):
+        super().__init__(wizard)
+        self.wizard_ref = wizard
+        self.probe = None
+        self.setTitle("確認")
+        layout = QVBoxLayout(self)
+        self.summary = QLabel("", self)
+        self.summary.setWordWrap(True)
+        self.summary.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self.summary)
+
+        layout.addWidget(
+            QLabel("座標系が違う場合は、ここで選び直してください。", self)
+        )
+        zone_row = QHBoxLayout()
+        self.zone_combo = QComboBox(self)
+        self.zone_combo.addItem("判定した座標系を使う", None)
+        for zone in range(1, 20):
+            self.zone_combo.addItem(zone_label(zone), zone)
+        self.datum_combo = QComboBox(self)
+        self.datum_combo.addItem("JGD2011", "jgd2011")
+        self.datum_combo.addItem("JGD2000", "jgd2000")
+        zone_row.addWidget(self.zone_combo)
+        zone_row.addWidget(self.datum_combo)
+        zone_row.addStretch(1)
+        layout.addLayout(zone_row)
+
+        self.metres_check = QCheckBox(
+            "標高はメートルで入っていて、基準もそろっています", self
+        )
+        layout.addWidget(self.metres_check)
+        layout.addStretch(1)
+        self.metres_check.toggled.connect(self.completeChanged.emit)
+        self.zone_combo.currentIndexChanged.connect(
+            lambda _index: self.completeChanged.emit()
+        )
+
+    def initializePage(self):
+        wizard = self.wizard_ref
+        zone = None
+        datum = "jgd2011"
+        if wizard.selected_format() in ("text", "forest"):
+            zone = wizard.input_page.zone_combo.currentData()
+            datum = wizard.input_page.datum_combo.currentData()
+        self.probe = probe_input(
+            wizard.selected_format(),
+            wizard.input_page.folder_edit.text().strip(),
+            zone=zone,
+            datum=datum,
+        )
+        self.summary.setText(self._summary_text())
+        self.completeChanged.emit()
+
+    def _summary_text(self):
+        wizard = self.wizard_ref
+        probe = self.probe or {}
+        purpose = dict((row[0], row[1]) for row in PURPOSES)[
+            wizard.selected_purpose()
+        ]
+        fmt = dict((row[0], row[1]) for row in FORMATS)[
+            wizard.selected_format()
+        ]
+        tone = dict((row[0], row[1]) for row in TONES)[
+            wizard.selected_tone()
+        ]
+        lines = [
+            "目的：%s" % purpose,
+            "入力形式：%s" % fmt,
+            "ファイル：%d件" % probe.get("file_count", 0),
+        ]
+        if probe.get("crs_label"):
+            lines.append(
+                "座標系：%s。この座標系でいいですか" % probe["crs_label"]
+            )
+            if probe.get("crs_reason"):
+                lines.append("　（%s）" % probe["crs_reason"])
+        else:
+            lines.append("座標系：判定できませんでした。下で選んでください。")
+            if probe.get("crs_reason"):
+                lines.append("　（%s）" % probe["crs_reason"])
+        selected = wizard.input_page.resolution_spin.value()
+        output = wizard.input_page.output_resolution()
+        detected = probe.get("resolution")
+        if wizard.selected_format() == "lidar":
+            lines.append("出力セルサイズ：%gm" % output)
+            lines.append(
+                "補間半径：自動（%gm × √2 ＝ %.3fm）"
+                % (output, output * math.sqrt(2))
+            )
+            lines.append("点の少ない場所は欠測になることがあります。")
+        else:
+            if detected:
+                lines.append(
+                    "入力解像度：検出 %gm、指定 %gm" % (detected, selected)
+                )
+                if abs(detected - selected) > 1e-9:
+                    lines.append(
+                        "選択した入力解像度が入力ファイルと違います。"
+                        "戻って確認してください。"
+                    )
+            else:
+                lines.append(
+                    "入力解像度：指定 %gm（ファイルからは未確認）" % selected
+                )
+            lines.append("出力セルサイズ：%gm" % output)
+        if probe.get("elevation_min") is not None:
+            lines.append(
+                "標高の範囲：%.1f〜%.1fm（%s）"
+                % (
+                    probe["elevation_min"],
+                    probe["elevation_max"],
+                    probe.get("elevation_note") or "",
+                )
+            )
+            lines.append(
+                "　標高100mの場所が100と入っていればメートルです。"
+                "10000のような数字ならセンチメートルです。"
+            )
+        else:
+            lines.append("標高の範囲：未確認（この形式では事前に読めません）")
+        lines.append("色調：%s" % tone)
+        lines.append(
+            "出力先：%s" % wizard.output_page.folder_edit.text().strip()
+        )
+        for warning in probe.get("warnings", []):
+            lines.append("注意：%s" % warning)
+        return "\n".join(lines)
+
+    def isComplete(self):
+        if not self.metres_check.isChecked():
+            return False
+        if self.probe and self.probe.get("file_count", 0) == 0:
+            return False
+        # 座標系が判定できず、手でも選んでいない場合は進ませない。
+        # テキスト・森林成果は入力画面で系を選んでいるので判定済み扱い。
+        if self.wizard_ref.selected_format() in ("text", "forest"):
+            return True
+        if self.zone_combo.currentData() is not None:
+            return True
+        return bool(self.probe and self.probe.get("crs_epsg"))
+
+
+class EasyWizard(QWizard):
+    """「かんたん作成」の画面。selection() で選択辞書を返す。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("CS Map Sheets かんたん作成")
+        self.setOption(QWizard.WizardOption.NoBackButtonOnStartPage, True)
+        self.purpose_page = _PurposePage(self)
+        self.input_page = _InputPage(self)
+        self.output_page = _OutputPage(self)
+        self.confirm_page = _ConfirmPage(self)
+        for page in (
+            self.purpose_page,
+            self.input_page,
+            self.output_page,
+            self.confirm_page,
+        ):
+            self.addPage(page)
+        self.setButtonText(QWizard.WizardButton.NextButton, "次へ")
+        self.setButtonText(QWizard.WizardButton.BackButton, "戻って直す")
+        self.setButtonText(QWizard.WizardButton.FinishButton, "この設定で作る")
+        self.setButtonText(QWizard.WizardButton.CancelButton, "やめる")
+
+    def selected_purpose(self):
+        return _selected(self.purpose_page.purpose_buttons)
+
+    def selected_format(self):
+        return _selected(self.purpose_page.format_buttons)
+
+    def selected_tone(self):
+        return _selected(self.output_page.tone_buttons)
+
+    def selection(self):
+        fmt = self.selected_format()
+        zone = self.confirm_page.zone_combo.currentData()
+        datum = self.confirm_page.datum_combo.currentData()
+        if zone is None and fmt in ("text", "forest"):
+            zone = self.input_page.zone_combo.currentData()
+            datum = self.input_page.datum_combo.currentData()
+        return {
+            "purpose": self.selected_purpose(),
+            "format": fmt,
+            "input_folder": self.input_page.folder_edit.text().strip(),
+            "resolution": self.input_page.resolution_spin.value(),
+            "output_resolution": self.input_page.output_resolution(),
+            "tone": self.selected_tone(),
+            "output_folder": self.output_page.folder_edit.text().strip(),
+            "metres_confirmed": self.confirm_page.metres_check.isChecked(),
+            "zone": zone,
+            "datum": datum,
+            "text_axes": _selected(self.input_page.axes_buttons),
+        }

@@ -1,0 +1,306 @@
+"""「かんたん作成」確認画面用に、入力フォルダーの中身を軽く読む。
+
+座標系は本体の自動推定（engine/zone_inference.py、ラスタは
+engine/pipeline.py の infer_target_crs_from_raster）の結果を見せる。
+標高範囲と解像度は形式ごとに取れる範囲で読み、取れないものは
+None（画面では「未確認」）として正直に返す。重い全件走査はしない。
+Copyright (C) 2026 Yoichi Wada. GPL-3.0-only.
+"""
+
+import math
+import os
+import re
+import struct
+import zipfile
+from pathlib import Path
+
+from .easy_params import zone_label
+
+EXTENSIONS = {
+    "raster": (".tif", ".tiff", ".img", ".asc", ".vrt"),
+    "gsi": (".xml", ".zip"),
+    "text": (".xyz", ".csv", ".txt"),
+    "lidar": (".las", ".laz"),
+    "forest": (".lem", ".csv", ".txt", ".xyz", ".tif", ".tiff", ".zip"),
+}
+
+# 統計・標本読みの上限。確認画面で主スレッドを長く止めないため。
+STATS_FILE_LIMIT = 10
+TEXT_ROW_LIMIT = 20000
+GSI_VALUE_LIMIT = 200000
+
+
+def list_input_files(folder, fmt, recursive=True):
+    """形式に合うファイルを名前順に返す（件数表示と標本読み用）。"""
+    extensions = EXTENSIONS[fmt]
+    root = Path(folder)
+    found = []
+    if root.is_file():
+        return [root] if root.suffix.lower() in extensions else []
+    if not root.is_dir():
+        return []
+    walker = (
+        os.walk(root) if recursive else [(str(root), [], os.listdir(root))]
+    )
+    for current, dirs, names in walker:
+        dirs.sort()
+        for name in sorted(names):
+            if Path(name).suffix.lower() in extensions:
+                found.append(Path(current) / name)
+    return found
+
+
+def _result(files):
+    return {
+        "file_count": len(files),
+        "crs_epsg": None,
+        "crs_label": None,
+        "crs_reason": None,
+        "resolution": None,
+        "elevation_min": None,
+        "elevation_max": None,
+        "elevation_note": None,
+        "warnings": [],
+    }
+
+
+def _epsg_of_wkt(wkt, osr):
+    srs = osr.SpatialReference()
+    if srs.SetFromUserInput(wkt) != 0:
+        return None, None
+    code = srs.GetAuthorityCode(None)
+    epsg = int(code) if code and code.isdigit() else None
+    return epsg, srs
+
+
+def _label_for_epsg(epsg):
+    if epsg is None:
+        return None
+    if 6669 <= epsg <= 6687:
+        return "%s（JGD2011、EPSG:%d）" % (zone_label(epsg - 6668), epsg)
+    if 2443 <= epsg <= 2461:
+        return "%s（JGD2000、EPSG:%d）" % (zone_label(epsg - 2442), epsg)
+    return "EPSG:%d" % epsg
+
+
+def _probe_raster_files(files, result):
+    """GDALで読めるラスタ（標高ラスタ／森林成果のTIFF）の確認。"""
+    from osgeo import gdal, osr
+
+    from .engine.pipeline import _jpr_zone_of, infer_target_crs_from_raster
+
+    resolutions = set()
+    for path in files[:STATS_FILE_LIMIT]:
+        ds = gdal.Open(str(path))
+        if ds is None or ds.RasterCount < 1:
+            result["warnings"].append("開けないファイルがあります: %s" % path.name)
+            continue
+        gt = ds.GetGeoTransform()
+        if gt and gt[1] > 0:
+            resolutions.add(round(gt[1], 6))
+        if result["crs_epsg"] is None and ds.GetProjection():
+            wkt, reason = infer_target_crs_from_raster(str(path), gdal)
+            if wkt:
+                epsg, _srs = _epsg_of_wkt(wkt, osr)
+                result["crs_epsg"] = epsg
+                result["crs_label"] = _label_for_epsg(epsg)
+                result["crs_reason"] = "入力ファイルの座標系から判定しました。"
+            else:
+                result["crs_reason"] = reason
+        band = ds.GetRasterBand(1)
+        try:
+            stats = band.ComputeStatistics(True)
+        except RuntimeError:
+            stats = None
+        if stats:
+            lo, hi = stats[0], stats[1]
+            if math.isfinite(lo) and math.isfinite(hi):
+                if (result["elevation_min"] is None
+                        or lo < result["elevation_min"]):
+                    result["elevation_min"] = lo
+                if (result["elevation_max"] is None
+                        or hi > result["elevation_max"]):
+                    result["elevation_max"] = hi
+        ds = None
+    if len(resolutions) == 1:
+        result["resolution"] = next(iter(resolutions))
+    elif len(resolutions) > 1:
+        listed = "、".join("%gm" % value for value in sorted(resolutions))
+        result["warnings"].append(
+            "解像度が混在しています（%s）。先頭の標本で確認しています。" % listed
+        )
+        result["resolution"] = sorted(resolutions)[0]
+    if result["elevation_min"] is not None:
+        result["elevation_note"] = "先頭%d件の統計（近似）" % min(
+            len(files), STATS_FILE_LIMIT
+        )
+    _ = _jpr_zone_of  # 推定は infer_target_crs_from_raster 側で行う
+
+
+def _probe_with_zone_inference(fmt, folder, result, input_crs_wkt=""):
+    from osgeo import osr
+
+    from .engine.pipeline import _jpr_zone_of
+    from .engine.zone_inference import infer_target_crs
+
+    wkt, reason = infer_target_crs(
+        fmt, input_crs_wkt, [str(folder)], True, osr, _jpr_zone_of
+    )
+    if wkt:
+        epsg, _srs = _epsg_of_wkt(wkt, osr)
+        result["crs_epsg"] = epsg
+        result["crs_label"] = _label_for_epsg(epsg)
+        result["crs_reason"] = reason
+    else:
+        result["crs_reason"] = reason
+
+
+_GSI_TUPLE = re.compile(rb"([^,\s<>]+),(-?\d+(?:\.\d+)?)")
+
+
+def _gsi_elevation_sample(files, result):
+    values = []
+    for path in files[:3]:
+        chunks = []
+        try:
+            if path.suffix.lower() == ".zip":
+                with zipfile.ZipFile(path) as archive:
+                    names = [
+                        n for n in archive.namelist()
+                        if n.lower().endswith(".xml")
+                    ]
+                    for name in names[:3]:
+                        with archive.open(name) as handle:
+                            chunks.append(handle.read(8 * 1024 * 1024))
+            else:
+                chunks.append(path.read_bytes()[: 8 * 1024 * 1024])
+        except (OSError, zipfile.BadZipFile):
+            continue
+        for chunk in chunks:
+            start = chunk.find(b"tupleList")
+            if start < 0:
+                continue
+            for kind, raw in _GSI_TUPLE.findall(chunk[start:]):
+                if kind in ("データなし".encode(), "海水面".encode()):
+                    continue
+                value = float(raw)
+                if value != -9999 and math.isfinite(value):
+                    values.append(value)
+                if len(values) >= GSI_VALUE_LIMIT:
+                    break
+            if len(values) >= GSI_VALUE_LIMIT:
+                break
+        if values:
+            break
+    if values:
+        result["elevation_min"] = min(values)
+        result["elevation_max"] = max(values)
+        result["elevation_note"] = "先頭ファイルの標本（%d点）" % len(values)
+
+
+def _text_elevation_sample(files, result):
+    values = []
+    for path in files[:3]:
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace") as handle:
+                for line in handle:
+                    parts = re.split(r"[,\t; ]+", line.strip())
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        value = float(parts[2])
+                    except ValueError:
+                        continue  # 見出し行など
+                    if math.isfinite(value) and value != -9999:
+                        values.append(value)
+                    if len(values) >= TEXT_ROW_LIMIT:
+                        break
+        except OSError:
+            continue
+        if values:
+            break
+    if values:
+        result["elevation_min"] = min(values)
+        result["elevation_max"] = max(values)
+        result["elevation_note"] = "先頭ファイルの標本（%d行）" % len(values)
+
+
+def _las_elevation_range(files, result):
+    """LASヘッダーのZ範囲（全点。樹木・建物を含む）を読む。"""
+    lows, highs = [], []
+    for path in files[:STATS_FILE_LIMIT]:
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(375)
+        except OSError:
+            continue
+        if len(head) < 227 or head[:4] != b"LASF":
+            continue
+        # LAS仕様: Max/Min X,Y,Z は179バイト目から double×6。
+        max_x, min_x, max_y, min_y, max_z, min_z = struct.unpack_from(
+            "<6d", head, 179
+        )
+        _ = (max_x, min_x, max_y, min_y)
+        if math.isfinite(min_z) and math.isfinite(max_z) and min_z <= max_z:
+            lows.append(min_z)
+            highs.append(max_z)
+    if lows:
+        result["elevation_min"] = min(lows)
+        result["elevation_max"] = max(highs)
+        result["elevation_note"] = "LASヘッダーの全点範囲（樹木・建物を含む）"
+
+
+def probe_input(fmt, folder, zone=None, datum="jgd2011"):
+    """確認画面に表示する判定結果を返す。
+
+    zone が指定されている場合は、その系を入力座標系として推定に渡す
+    （テキスト・森林成果）。戻り値のキーは _result() を参照。
+    """
+    files = list_input_files(folder, fmt)
+    result = _result(files)
+    if not files:
+        result["warnings"].append(
+            "この形式のファイルがフォルダーに見つかりません。"
+            "形式とフォルダーを確かめてください。"
+        )
+        return result
+
+    input_crs_wkt = ""
+    if zone is not None:
+        from osgeo import osr
+
+        from .easy_params import epsg_for_zone
+
+        srs = osr.SpatialReference()
+        if srs.ImportFromEPSG(epsg_for_zone(zone, datum)) == 0:
+            input_crs_wkt = srs.ExportToWkt()
+
+    try:
+        if fmt == "raster":
+            _probe_raster_files(files, result)
+        elif fmt == "gsi":
+            _probe_with_zone_inference(fmt, folder, result)
+            _gsi_elevation_sample(files, result)
+        elif fmt == "lidar":
+            _probe_with_zone_inference(fmt, folder, result, input_crs_wkt)
+            _las_elevation_range(files, result)
+            result["warnings"].append(
+                "分類されていない点群では、地表面の取り出し精度が落ちます。"
+                "実行にはPDALが必要です。"
+            )
+        elif fmt == "forest":
+            tiffs = [
+                p for p in files if p.suffix.lower() in (".tif", ".tiff")
+            ]
+            if tiffs:
+                _probe_raster_files(tiffs, result)
+            if result["crs_epsg"] is None:
+                _probe_with_zone_inference(
+                    fmt, folder, result, input_crs_wkt
+                )
+        elif fmt == "text":
+            _probe_with_zone_inference(fmt, folder, result, input_crs_wkt)
+            _text_elevation_sample(files, result)
+    except Exception as exc:  # 確認画面では落とさず、理由を表示する
+        result["warnings"].append("中身の確認で問題がありました: %s" % exc)
+    return result

@@ -183,8 +183,8 @@ PARAMETER_SECTIONS = {
         "XYZ_LIMIT",
     ),
     "出力": (
-        "COMPRESSION", "MERGED_GEOTIFF", "MERGED_COG", "MERGED_DEM",
-        "LOAD", "OUTPUT",
+        "COMPRESSION", "SHEETS", "MERGED_GEOTIFF", "MERGED_COG",
+        "MERGED_DEM", "LOAD", "OUTPUT",
     ),
 }
 # 区分名と重なる既存の接頭辞は外す（例：「テキスト：区切り文字」→「【テキスト】区切り文字」）
@@ -891,6 +891,16 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             compression.flags() | Qgis.ProcessingParameterFlag.Advanced
         )
         self.addParameter(compression)
+        sheets = QgsProcessingParameterBoolean(
+            "SHEETS",
+            "図郭ごとのGeoTIFFと図郭索引を作る"
+            "（無効では結合GeoTIFFだけを作る）",
+            True,
+        )
+        sheets.setFlags(
+            sheets.flags() | Qgis.ProcessingParameterFlag.Advanced
+        )
+        self.addParameter(sheets)
         self.addParameter(
             QgsProcessingParameterBoolean(
                 "MERGED_GEOTIFF",
@@ -1438,6 +1448,9 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             compression=["DEFLATE", "NONE"][
                 self.parameterAsEnum(parameters, "COMPRESSION", context)
             ],
+            sheets_enabled=self.parameterAsBool(
+                parameters, "SHEETS", context
+            ),
             merged_geotiff_enabled=self.parameterAsBool(
                 parameters, "MERGED_GEOTIFF", context
             ),
@@ -1667,7 +1680,11 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
         outputs = {
             "OUTPUT": str(self.result_dir),
             "CS_IMAGE": str(self.result_dir / "cs_relief.vrt"),
-            "SHEET_INDEX": str(self.result_dir / "sheet_index.gpkg"),
+            "SHEET_INDEX": (
+                str(self.result_dir / "sheet_index.gpkg")
+                if self.settings.get("sheets_enabled", True)
+                else ""
+            ),
             "MANIFEST": str(self.result_dir / "run.json"),
         }
         outputs["INPUT_WORK"] = (
@@ -1696,10 +1713,10 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             else ""
         )
         if self.load_outputs and context.project() is not None:
-            for key, label in [
-                ("CS_IMAGE", "CS方式立体図"),
-                ("SHEET_INDEX", "CS出力図郭"),
-            ]:
+            load_items = [("CS_IMAGE", "CS方式立体図")]
+            if self.settings.get("sheets_enabled", True):
+                load_items.append(("SHEET_INDEX", "CS出力図郭"))
+            for key, label in load_items:
                 details = QgsProcessingContext.LayerDetails(
                     label, context.project(), key
                 )

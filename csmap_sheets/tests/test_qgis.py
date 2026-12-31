@@ -12,6 +12,37 @@ except ImportError:
 
 @unittest.skipUnless(AVAILABLE, "QGIS is not installed")
 class QgisTests(unittest.TestCase):
+    def test_easy_wizard_output_cell_and_point_radius(self):
+        from csmap_sheets.easy_wizard import EasyWizard
+        from csmap_sheets.easy_params import build_parameters
+
+        wizard = EasyWizard()
+        page = wizard.input_page
+        page.initializePage()
+        page.resolution_spin.setValue(1.0)
+        self.assertEqual(page.output_resolution(), 1.0)
+        page.output_override.setChecked(True)
+        page.output_resolution_spin.setValue(2.0)
+        self.assertEqual(page.output_resolution(), 2.0)
+        page.resolution_spin.setValue(0.5)
+        self.assertEqual(page.output_resolution(), 2.0)
+        page.output_override.setChecked(False)
+        self.assertEqual(page.output_resolution(), 0.5)
+        wizard.purpose_page.format_buttons["lidar"].setChecked(True)
+        page.initializePage()
+        self.assertEqual(page.resolution_label.text(), "出力の画素の大きさ")
+        self.assertTrue(page.output_override.isHidden())
+        page.resolution_spin.setValue(1.0)
+        summary = wizard.confirm_page._summary_text()
+        self.assertIn("1.414m", summary)
+        self.assertNotIn("入力解像度", summary)
+        selected = wizard.selection()
+        selected.update(input_folder="/data/points", output_folder="/out",
+                        metres_confirmed=True)
+        self.assertEqual(build_parameters(selected)["CELL"], 1.0)
+        self.assertEqual(build_parameters(selected)["POINT_RADIUS_MODE"], 0)
+        wizard.close()
+
     def test_profile_widget_confirms_normalized_path_and_cancellation(self):
         import tempfile
         from pathlib import Path

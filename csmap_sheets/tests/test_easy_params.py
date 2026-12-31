@@ -1,0 +1,211 @@
+"""「かんたん作成」のパラメータ組み立てと入力確認のテスト。"""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from csmap_sheets.easy_params import build_parameters, epsg_for_zone
+
+
+def selection(**overrides):
+    base = {
+        "purpose": "view",
+        "format": "raster",
+        "input_folder": "/data/dem",
+        "resolution": 0.5,
+        "tone": "legacy",
+        "output_folder": "/data/out",
+        "metres_confirmed": True,
+        "zone": None,
+        "datum": "jgd2011",
+        "text_axes": "north_east",
+    }
+    base.update(overrides)
+    return base
+
+
+class EasyParamsTests(unittest.TestCase):
+    def test_view_is_merged_only_without_xyz(self):
+        params = build_parameters(selection())
+        self.assertFalse(params["SHEETS"])
+        self.assertTrue(params["MERGED_GEOTIFF"])
+        self.assertFalse(params["XYZ"])
+        self.assertEqual(params["LEVEL"], 0)
+        self.assertEqual(params["CELL"], 0.5)
+
+    def test_output_resolution_defaults_to_input(self):
+        for cell in (0.5, 1.0, 2.0):
+            params = build_parameters(selection(resolution=cell))
+            self.assertEqual(params["CELL"], cell)
+            self.assertEqual(params["POINT_RADIUS_MODE"], 0)
+
+    def test_output_resolution_override_preserves_input_grid(self):
+        params = build_parameters(
+            selection(format="text", zone=9, resolution=0.5,
+                      output_resolution=1.0)
+        )
+        self.assertEqual(params["TEXT_CELL"], 0.5)
+        self.assertEqual(params["CELL"], 1.0)
+        with self.assertRaises(ValueError):
+            build_parameters(selection(output_resolution=0))
+
+    def test_point_radius_mode_and_cell(self):
+        for cell in (0.5, 1.0, 2.0):
+            params = build_parameters(
+                selection(format="lidar", resolution=cell)
+            )
+            self.assertEqual(params["CELL"], cell)
+            self.assertEqual(params["POINT_RADIUS_MODE"], 0)
+
+    def test_sheets_and_web_purposes(self):
+        sheets = build_parameters(selection(purpose="sheets"))
+        self.assertTrue(sheets["SHEETS"])
+        self.assertFalse(sheets["XYZ"])
+        web = build_parameters(selection(purpose="web"))
+        self.assertTrue(web["SHEETS"])
+        self.assertTrue(web["XYZ"])
+
+    def test_fixed_settings(self):
+        params = build_parameters(selection())
+        self.assertEqual(params["SIGMA_UNIT"], 0)
+        self.assertEqual(params["SIGMA"], 3.0)
+        self.assertEqual(params["SLOPE_ALGORITHM"], 0)  # Horn法
+        self.assertEqual(params["NODATA_EDGE_MODE"], 0)
+        self.assertTrue(params["LOAD"])
+        self.assertTrue(params["METRES"])
+        self.assertEqual(params["GROUND_CLASSES"], "2")
+
+    def test_tones(self):
+        legacy = build_parameters(selection(tone="legacy"))
+        self.assertEqual(legacy["RENDER_MODE"], 0)
+        self.assertEqual(legacy["LEGACY_PRESET"], 0)
+        self.assertEqual(legacy["CURVE_LIMIT"], 0.05)
+        self.assertEqual(
+            (legacy["ELEV_MIN"], legacy["ELEV_MAX"]), (0.0, 3000.0)
+        )
+        fme = build_parameters(selection(tone="fme"))
+        self.assertEqual(fme["RENDER_MODE"], 1)
+        self.assertEqual(fme["FME_STRETCH"], 1)  # 長野県実績値
+        self.assertEqual(fme["CURVE_LIMIT"], 0.1)
+        self.assertEqual((fme["ELEV_MIN"], fme["ELEV_MAX"]), (200.0, 2000.0))
+
+    def test_format_enum_mapping(self):
+        expected = {
+            "raster": 0,
+            "gsi": 1,
+            "text": 2,
+            "lidar": 3,
+            "forest": 4,
+        }
+        for fmt, enum in expected.items():
+            extra = {"zone": 9} if fmt in ("text", "forest") else {}
+            params = build_parameters(selection(format=fmt, **extra))
+            self.assertEqual(params["INPUT_TYPE"], enum, fmt)
+
+    def test_text_requires_zone_and_passes_axes_and_cell(self):
+        with self.assertRaises(ValueError):
+            build_parameters(selection(format="text"))
+        params = build_parameters(
+            selection(format="text", zone=9, resolution=1.0)
+        )
+        self.assertEqual(params["CRS"], "EPSG:6677")
+        self.assertEqual(params["INPUT_CRS"], "EPSG:6677")
+        self.assertEqual(params["TEXT_AXES"], 1)  # 測量X・Y
+        self.assertEqual(params["TEXT_CELL"], 1.0)
+        east = build_parameters(
+            selection(format="text", zone=9, text_axes="east_north")
+        )
+        self.assertEqual(east["TEXT_AXES"], 0)
+
+    def test_zone_override_for_raster_sets_output_crs_only(self):
+        params = build_parameters(selection(zone=4, datum="jgd2000"))
+        self.assertEqual(params["CRS"], "EPSG:2446")
+        self.assertNotIn("INPUT_CRS", params)
+
+    def test_metres_confirmation_is_required(self):
+        with self.assertRaises(ValueError):
+            build_parameters(selection(metres_confirmed=False))
+
+    def test_invalid_choices(self):
+        for overrides in (
+            {"purpose": "unknown"},
+            {"format": "unknown"},
+            {"tone": "unknown"},
+            {"resolution": 0},
+            {"input_folder": ""},
+            {"output_folder": ""},
+        ):
+            with self.assertRaises(ValueError, msg=str(overrides)):
+                build_parameters(selection(**overrides))
+
+    def test_epsg_for_zone(self):
+        self.assertEqual(epsg_for_zone(1), 6669)
+        self.assertEqual(epsg_for_zone(19), 6687)
+        self.assertEqual(epsg_for_zone(9, "jgd2000"), 2451)
+        with self.assertRaises(ValueError):
+            epsg_for_zone(20)
+
+
+class EasyProbeTests(unittest.TestCase):
+    def test_text_probe_samples_elevation(self):
+        try:
+            from osgeo import osr  # noqa: F401
+        except ImportError:
+            self.skipTest("GDAL is not installed")
+        from csmap_sheets.easy_probe import probe_input
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.csv"
+            path.write_text(
+                "x,y,z\n-1000,1000,120.5\n-999,1000,840.0\n",
+                encoding="utf-8",
+            )
+            result = probe_input("text", tmp, zone=9)
+            self.assertEqual(result["file_count"], 1)
+            self.assertEqual(result["elevation_min"], 120.5)
+            self.assertEqual(result["elevation_max"], 840.0)
+            self.assertEqual(result["crs_epsg"], 6677)
+
+    def test_empty_folder_warns(self):
+        from csmap_sheets.easy_probe import probe_input
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = probe_input("raster", tmp)
+            self.assertEqual(result["file_count"], 0)
+            self.assertTrue(result["warnings"])
+
+    def test_raster_probe_reads_crs_resolution_and_range(self):
+        try:
+            from osgeo import gdal, osr
+        except ImportError:
+            self.skipTest("GDAL is not installed")
+        from csmap_sheets.easy_probe import probe_input
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dem.tif"
+            ds = gdal.GetDriverByName("GTiff").Create(
+                str(path), 4, 4, 1, gdal.GDT_Float32
+            )
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(6677)
+            ds.SetProjection(srs.ExportToWkt())
+            ds.SetGeoTransform((-1000, 0.5, 0, 1000, 0, -0.5))
+            band = ds.GetRasterBand(1)
+            band.SetNoDataValue(-9999)
+            band.Fill(100)
+            band.WriteArray(
+                __import__("numpy").array(
+                    [[100, 200, 300, 400]] * 4, dtype="float32"
+                )
+            )
+            ds = None
+            result = probe_input("raster", tmp)
+            self.assertEqual(result["file_count"], 1)
+            self.assertEqual(result["crs_epsg"], 6677)
+            self.assertEqual(result["resolution"], 0.5)
+            self.assertEqual(result["elevation_min"], 100.0)
+            self.assertEqual(result["elevation_max"], 400.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
