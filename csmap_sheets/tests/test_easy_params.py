@@ -124,6 +124,10 @@ class EasyParamsTests(unittest.TestCase):
 
 class EasyProbeTests(unittest.TestCase):
     def test_text_probe_samples_elevation(self):
+        try:
+            from osgeo import osr  # noqa: F401
+        except ImportError:
+            self.skipTest("GDAL is not installed")
         from csmap_sheets.easy_probe import probe_input
 
         with tempfile.TemporaryDirectory() as tmp:

@@ -25,7 +25,9 @@ from qgis.PyQt.QtWidgets import (
     QWizardPage,
 )
 
-from .easy_params import FORMATS, PURPOSES, RESOLUTION_PRESETS, TONES, zone_label
+from .easy_params import (
+    FORMATS, PURPOSES, RESOLUTION_PRESETS, TONES, zone_label,
+)
 from .easy_probe import probe_input
 
 

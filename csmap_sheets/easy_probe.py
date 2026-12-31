@@ -39,7 +39,9 @@ def list_input_files(folder, fmt, recursive=True):
         return [root] if root.suffix.lower() in extensions else []
     if not root.is_dir():
         return []
-    walker = os.walk(root) if recursive else [(str(root), [], os.listdir(root))]
+    walker = (
+        os.walk(root) if recursive else [(str(root), [], os.listdir(root))]
+    )
     for current, dirs, names in walker:
         dirs.sort()
         for name in sorted(names):
@@ -113,9 +115,11 @@ def _probe_raster_files(files, result):
         if stats:
             lo, hi = stats[0], stats[1]
             if math.isfinite(lo) and math.isfinite(hi):
-                if result["elevation_min"] is None or lo < result["elevation_min"]:
+                if (result["elevation_min"] is None
+                        or lo < result["elevation_min"]):
                     result["elevation_min"] = lo
-                if result["elevation_max"] is None or hi > result["elevation_max"]:
+                if (result["elevation_max"] is None
+                        or hi > result["elevation_max"]):
                     result["elevation_max"] = hi
         ds = None
     if len(resolutions) == 1:
