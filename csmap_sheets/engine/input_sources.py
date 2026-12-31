@@ -230,11 +230,17 @@ def point_radius_record(c):
     cell = c.get("cell_size")
     radius = None
     if applied:
-        if isinstance(cell, bool) or not isinstance(cell, (int, float)) or not math.isfinite(cell) or cell <= 0:
+        if (isinstance(cell, bool)
+                or not isinstance(cell, (int, float))
+                or not math.isfinite(cell) or cell <= 0):
             raise ValueError("cell_size must be finite and positive")
-        radius = cell * math.sqrt(2.0) if mode == "auto" else c.get("point_radius", 2.0)
-        if isinstance(radius, bool) or not isinstance(radius, (int, float)) or not math.isfinite(radius) or radius <= 0:
-            raise ValueError("Effective point radius must be finite and positive")
+        radius = (cell * math.sqrt(2.0) if mode == "auto"
+                  else c.get("point_radius", 2.0))
+        if (isinstance(radius, bool)
+                or not isinstance(radius, (int, float))
+                or not math.isfinite(radius) or radius <= 0):
+            raise ValueError(
+                "Effective point radius must be finite and positive")
     return dict(mode=mode, applied=applied, cell_size_m=cell,
                 effective_radius_m=radius)
 
@@ -1001,7 +1007,8 @@ def prepare_inputs(c, work, gdal, osr, feedback=None):
         and not c["normalize_rasters"]
         and not c["input_crs"]
     ):
-        return c, {"mode": "raster_passthrough", "point_radius": point_radius_record(c)}
+        return c, {"mode": "raster_passthrough",
+                   "point_radius": point_radius_record(c)}
     work = Path(work)
     work.mkdir(parents=True, exist_ok=False)
     report = {

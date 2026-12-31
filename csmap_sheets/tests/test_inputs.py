@@ -663,7 +663,6 @@ class InputTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inputs.validate_input(config(**extra))
 
-
     def test_point_radius_modes_and_writer_halo(self):
         import math
         for input_type, text_mode, reader in (
@@ -672,25 +671,33 @@ class InputTests(unittest.TestCase):
         ):
             for cell in (0.5, 1.0, 2.0, 5.0, 10.0):
                 c = config(input_type=input_type, text_mode=text_mode,
-                           cell_size=cell, point_radius_mode="auto", point_radius=7.0)
+                           cell_size=cell, point_radius_mode="auto",
+                           point_radius=7.0)
                 record = inputs.point_radius_record(c)
                 self.assertTrue(record["applied"])
-                self.assertAlmostEqual(record["effective_radius_m"], cell * math.sqrt(2))
+                self.assertAlmostEqual(
+                    record["effective_radius_m"], cell * math.sqrt(2))
                 self.assertEqual(c["point_radius"], 7.0)
-                records = [dict(read_path="test.laz", reader=reader, crs="EPSG:6677")]
-                pipeline, halo = points.build_pipeline(records, (0, 0, 64*cell, 64*cell), c, "out.tif")
+                records = [dict(read_path="test.laz", reader=reader,
+                                crs="EPSG:6677")]
+                pipeline, halo = points.build_pipeline(
+                    records, (0, 0, 64*cell, 64*cell), c, "out.tif")
                 writer = pipeline["pipeline"][-1]
-                self.assertAlmostEqual(writer["radius"], record["effective_radius_m"])
+                self.assertAlmostEqual(
+                    writer["radius"], record["effective_radius_m"])
                 self.assertEqual(writer["window_size"], 0)
                 self.assertEqual(halo, points.point_halo(c))
                 self.assertEqual(halo, 4)
                 self.assertAlmostEqual(writer["origin_x"], -halo * cell)
                 c["point_radius_mode"] = "manual"
-                self.assertEqual(inputs.point_radius_record(c)["effective_radius_m"], 7.0)
+                self.assertEqual(
+                    inputs.point_radius_record(c)["effective_radius_m"], 7.0)
                 del c["point_radius_mode"]
-                self.assertEqual(inputs.point_radius_record(c)["effective_radius_m"], 7.0)
+                self.assertEqual(
+                    inputs.point_radius_record(c)["effective_radius_m"], 7.0)
                 del c["point_radius"]
-                self.assertEqual(inputs.point_radius_record(c)["effective_radius_m"], 2.0)
+                self.assertEqual(
+                    inputs.point_radius_record(c)["effective_radius_m"], 2.0)
 
     def test_point_radius_invalid_and_not_applicable(self):
         for radius in (0, -1, float("nan"), float("inf"), True):
@@ -699,9 +706,11 @@ class InputTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             inputs.validate_input(config(point_radius_mode="unknown"))
         for input_type in ("raster", "gsi", "forest", "text"):
-            c = config(input_type=input_type, text_mode="grid", point_radius_mode="auto")
+            c = config(input_type=input_type, text_mode="grid",
+                       point_radius_mode="auto")
             self.assertFalse(inputs.point_radius_record(c)["applied"])
-            self.assertIsNone(inputs.point_radius_record(c)["effective_radius_m"])
+            self.assertIsNone(
+                inputs.point_radius_record(c)["effective_radius_m"])
 
     def test_pdal_branch_tags_and_halo(self):
         records = [
@@ -938,7 +947,8 @@ class PDALInputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             text = root / "sparse.csv"
-            text.write_text("X,Y,Z\n63.5,10.5,100\n65.5,10.5,200\n65.5,20.5,200\n")
+            text.write_text(
+                "X,Y,Z\n63.5,10.5,100\n65.5,10.5,200\n65.5,20.5,200\n")
             las = root / "sparse.las"
             spec = root / "create.json"
             spec.write_text(json.dumps({"pipeline": [
@@ -947,7 +957,9 @@ class PDALInputTests(unittest.TestCase):
                 {"type": "writers.las", "filename": str(las),
                  "minor_version": 4, "dataformat_id": 6},
             ]}))
-            points.run_process(shutil.which("pdal"), ["pipeline", str(spec)], root / "create.log")
+            points.run_process(
+                shutil.which("pdal"), ["pipeline", str(spec)],
+                root / "create.log")
 
             def sample(paths, x, y):
                 for path in paths:
@@ -967,12 +979,14 @@ class PDALInputTests(unittest.TestCase):
                                point_radius_mode=mode, point_radius=0.5)
                     prepared, report = inputs.prepare_inputs(
                         c, root / (kind + "_" + mode), gdal, osr)
-                    self.assertEqual(report["point_radius"], inputs.point_radius_record(c))
-                    # The first of these two source points is in an adjacent block.
-                    self.assertAlmostEqual(sample(prepared["inputs"], 64.5, 10.5),
-                                           150.0 if mode == "auto" else inputs.NODATA, places=3)
-                    self.assertEqual(sample(prepared["inputs"], 70.5, 10.5), inputs.NODATA)
-
+                    self.assertEqual(
+                        report["point_radius"], inputs.point_radius_record(c))
+                    # The first source point is in an adjacent block.
+                    self.assertAlmostEqual(
+                        sample(prepared["inputs"], 64.5, 10.5),
+                        150.0 if mode == "auto" else inputs.NODATA, places=3)
+                    self.assertEqual(
+                        sample(prepared["inputs"], 70.5, 10.5), inputs.NODATA)
 
     def test_classified_las_and_laz_match_and_ignore_canopy(self):
         from osgeo import gdal, osr

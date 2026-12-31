@@ -451,7 +451,8 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             defaultValue=1,
         )
         radius_mode.setMetadata({"widget_wrapper": {
-            "class": "csmap_sheets.profile_widget.PointRadiusModeWidgetWrapper",
+            "class": ("csmap_sheets.profile_widget."
+                      "PointRadiusModeWidgetWrapper"),
         }})
         self.addParameter(radius_mode)
         self.addParameter(

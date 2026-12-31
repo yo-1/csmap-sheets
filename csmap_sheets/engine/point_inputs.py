@@ -10,9 +10,11 @@ import subprocess  # nosec B404: PDAL CLI requires an external process
 import time
 
 try:
-    from .input_sources import cancelled, say, crs_of, text_rows, NODATA, point_radius_record
+    from .input_sources import (
+        cancelled, say, crs_of, text_rows, NODATA, point_radius_record)
 except ImportError:
-    from input_sources import cancelled, say, crs_of, text_rows, NODATA, point_radius_record
+    from input_sources import (
+        cancelled, say, crs_of, text_rows, NODATA, point_radius_record)
 
 
 def executable(c):

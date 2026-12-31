@@ -72,8 +72,10 @@ class ProfileDestinationWidgetWrapper(WidgetWrapper):
             raise InvalidParameterValue()
         return filename
 
+
 class PointRadiusModeWidgetWrapper(EnumWidgetWrapper):
-    """New GUI settings select auto; omitted legacy API arguments stay manual."""
+    ("New GUI settings select auto; omitted legacy API arguments "
+     "stay manual.")
 
     def __init__(self, *args, **kwargs):
         self._dependencies = {}
@@ -110,14 +112,16 @@ class PointRadiusModeWidgetWrapper(EnumWidgetWrapper):
                 cell_size=float(values["CELL"]),
                 point_radius_mode=("auto", "manual")[self.value()],
                 point_radius=float(values["POINT_RADIUS"]),
-                input_type=("raster", "gsi", "text", "lidar", "forest")[int(values["INPUT_TYPE"])],
+                input_type=("raster", "gsi", "text", "lidar", "forest")[
+                    int(values["INPUT_TYPE"])],
                 text_mode=("grid", "points")[int(values["TEXT_MODE"])],
             )
             profile = int(values["PROFILE"])
             if profile in (1, 2, 3):
                 config["cell_size"] = 2.0 if profile == 2 else 1.0
             elif profile == 4:
-                data = json.loads(Path(values["PROFILE_FILE"]).read_text(encoding="utf-8-sig"))
+                data = json.loads(Path(values["PROFILE_FILE"]).read_text(
+                    encoding="utf-8-sig"))
                 config, _ = merge_settings_profile(data, config)
             record = point_radius_record(config)
             if record["applied"]:
