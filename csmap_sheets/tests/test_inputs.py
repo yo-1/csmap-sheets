@@ -196,6 +196,47 @@ class InputTests(unittest.TestCase):
             self.assertIn(method, ("hardlink", "copy"))
             staged_path.unlink()
 
+    def test_read_only_unicode_lidar_is_copied_and_original_stays_read_only(self):
+        with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
+            root = Path(tmp)
+            source = root / "読み取り専用点群.laz"
+            source.write_bytes(b"read-only point cloud")
+            original_mode = source.stat().st_mode
+            source.chmod(original_mode & ~__import__("stat").S_IWUSR)
+            before = source.read_bytes()
+
+            staged, staged_path, method = points.stage_unicode_source(
+                source, root / "work", 0
+            )
+            self.assertTrue(staged.isascii())
+            self.assertEqual(method, "copy_read_only")
+            self.assertEqual(Path(staged).read_bytes(), before)
+            self.assertIsNotNone(staged_path)
+            self.assertTrue(
+                points._is_read_only_file(source),
+                "staging must not clear the original read-only attribute",
+            )
+            staged_path.unlink()
+            self.assertEqual(source.read_bytes(), before)
+            self.assertTrue(points._is_read_only_file(source))
+
+    def test_read_only_unicode_lidar_copy_failure_does_not_change_original(self):
+        with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
+            root = Path(tmp)
+            source = root / "読み取り専用点群.laz"
+            source.write_bytes(b"read-only point cloud")
+            source.chmod(source.stat().st_mode & ~__import__("stat").S_IWUSR)
+            before = source.read_bytes()
+            original_mode = source.stat().st_mode
+
+            with patch.object(points.shutil, "copy2", side_effect=OSError("copy failed")):
+                with self.assertRaisesRegex(OSError, "copy failed"):
+                    points.stage_unicode_source(source, root / "work", 0)
+
+            self.assertEqual(source.read_bytes(), before)
+            self.assertEqual(source.stat().st_mode, original_mode)
+            self.assertTrue(points._is_read_only_file(source))
+
     def test_ascii_lidar_path_is_not_replaced(self):
         with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
             source = Path(tmp) / "cloud.laz"
