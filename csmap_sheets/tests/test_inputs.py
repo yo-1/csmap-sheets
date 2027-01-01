@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import numpy as np
 from csmap_sheets.engine import (
     input_sources as inputs,
@@ -64,6 +64,144 @@ def xml(
 </gml:GridFunction>
 </gml:coverageFunction>
 </coverage></DEM></Dataset>'''.encode("utf-8")
+
+
+class PointStagingCleanupTests(unittest.TestCase):
+    """Exercise the actual inspection and block lifecycle with mocked PDAL."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="csmap_ascii_")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.stage = self.work / "pdal_ascii_inputs"
+        self.sources = []
+        self.before = []
+        self.info_count = 0
+        self.feedback = Mock()
+        self.feedback.isCanceled.return_value = False
+        self.gdal = Mock()
+
+        for name, readonly in (("点群1.las", True), ("点群2.laz", False)):
+            source = self.root / name
+            source.write_bytes(name.encode("utf-8"))
+            if readonly:
+                source.chmod(stat.S_IREAD)
+            self.sources.append(source)
+            info = source.stat()
+            self.before.append(
+                (source.read_bytes(), info.st_mode, info.st_mtime_ns,
+                 info.st_nlink)
+            )
+
+        self.c = config(
+            input_type="lidar", input_crs="EPSG:6677",
+            inputs=[str(p) for p in self.sources],
+        )
+        crs = Mock()
+        crs.ExportToWkt.return_value = "EPSG:6677"
+        for name, kwargs in (
+            ("executable", {"return_value": "pdal"}),
+            ("crs_of", {"return_value": crs}),
+            ("transform_bounds", {"side_effect": lambda b, *args: b}),
+            ("run_process", {"side_effect": self.run_pdal}),
+        ):
+            mocked = patch.object(points, name, **kwargs)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+
+    def run_pdal(self, exe, args, log, feedback, json_output=False):
+        if args[0] == "--version":
+            log.write_text("PDAL 2.10.0")
+            return None
+        if args[0] == "info":
+            self.info_count += 1
+            self.assertTrue(Path(args[-1]).is_file())
+            self.assertTrue(args[-1].isascii())
+            if self.info_count == getattr(self, "cancel_at", None):
+                feedback.isCanceled.return_value = True
+                points.cancelled(feedback)
+            if self.info_count == getattr(self, "fail_at", None):
+                raise RuntimeError("PDAL failed: corrupt LAS")
+            return {"summary": {
+                "bounds": {"minx": 1, "miny": 1, "maxx": 2, "maxy": 2},
+                "num_points": 2, "srs": "EPSG:6677",
+            }}
+        if getattr(self, "fail_block", False):
+            raise RuntimeError("PDAL failed: block")
+        pipe = json.loads(Path(args[1]).read_text(encoding="utf-8"))
+        writer = pipe["pipeline"][-1]
+        Path(writer["filename"]).touch()
+        ds = self.gdal.Open.return_value
+        ds.RasterCount = 1
+        size = writer["width"]
+        ds.RasterXSize = ds.RasterYSize = size
+        ds.GetGeoTransform.return_value = (
+            writer["origin_x"], 1, 0, writer["origin_y"] + size, 0, -1,
+        )
+        ds.GetRasterBand.return_value.ReadAsArray.return_value = np.full(
+            (self.c["point_tile_size"], self.c["point_tile_size"]),
+            inputs.NODATA,
+        )
+        return None
+
+    def process(self):
+        return points.points_to_rasters(
+            self.c, self.work, self.gdal, None, self.feedback
+        )
+
+    def assert_clean(self):
+        self.assertFalse(self.stage.exists(), "temporary LAS stage remains")
+        for source, before in zip(self.sources, self.before):
+            info = source.stat()
+            self.assertEqual(
+                (source.read_bytes(), info.st_mode, info.st_mtime_ns,
+                 info.st_nlink),
+                before,
+            )
+
+    def test_cancel_during_first_info_removes_copy(self):
+        self.cancel_at = 1
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.process()
+        self.assert_clean()
+
+    def test_second_info_error_removes_all_staged_inputs(self):
+        self.fail_at = 2
+        with self.assertRaisesRegex(RuntimeError, "corrupt LAS"):
+            self.process()
+        self.assert_clean()
+
+    def test_grid_validation_error_removes_all_staged_inputs(self):
+        self.c["max_pixels"] = 1
+        with self.assertRaisesRegex(ValueError, "mosaic exceeds"):
+            self.process()
+        self.assert_clean()
+
+    def test_block_error_removes_all_staged_inputs(self):
+        self.fail_block = True
+        with self.assertRaisesRegex(RuntimeError, "failed: block"):
+            self.process()
+        self.assert_clean()
+
+    def test_success_removes_all_staged_inputs(self):
+        outputs, detail = self.process()
+        self.assertEqual(outputs, [])
+        self.assertEqual(detail["empty_blocks"], 1)
+        self.assertEqual(len(detail["sources"]), 2)
+        self.assert_clean()
+
+    def test_partial_copy_failure_removes_temporary_file(self):
+        def partial_copy(source, destination):
+            destination.write_bytes(b"partial")
+            destination.chmod(stat.S_IREAD)
+            raise OSError("copy failed after writing")
+
+        with patch.object(points.shutil, "copy2", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "copy failed"):
+                self.process()
+        self.assert_clean()
 
 
 class InputTests(unittest.TestCase):

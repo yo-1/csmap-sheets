@@ -190,6 +190,39 @@ class QgisTests(unittest.TestCase):
                 )
                 loaded = None
 
+    def test_processing_output_layer_type_hints(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from qgis.core import QgsProject, QgsProcessingUtils
+        from csmap_sheets.algorithm import CSMapAlgorithm
+
+        with TemporaryDirectory() as tmp:
+            alg = CSMapAlgorithm()
+            alg.initAlgorithm()
+            alg.result_dir = Path(tmp)
+            alg.load_outputs = True
+            alg.settings = dict(
+                xyz_enabled=False, merged_geotiff_enabled=False,
+                merged_dem_enabled=False,
+            )
+            project = QgsProject()
+            context = QgsProcessingContext()
+            context.setProject(project)
+            with patch("csmap_sheets.engine.pipeline.run"):
+                outputs = alg.processAlgorithm(
+                    {}, context, QgsProcessingFeedback()
+                )
+            for name, hint in (
+                ("CS_IMAGE", QgsProcessingUtils.LayerHint.Raster),
+                ("SHEET_INDEX", QgsProcessingUtils.LayerHint.Vector),
+            ):
+                with self.subTest(name=name):
+                    details = context.layerToLoadOnCompletionDetails(
+                        outputs[name]
+                    )
+                    self.assertEqual(details.layerTypeHint, hint)
+
     def test_processing_index_style_overrides_configured_polygon_fill(self):
         import tempfile
         from pathlib import Path

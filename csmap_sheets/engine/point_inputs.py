@@ -117,6 +117,31 @@ def _is_read_only_file(path):
     )
 
 
+def _copy_staged_source(source, destination):
+    """Copy into a new file, rolling back even an incomplete copy."""
+    # Exclusive creation prevents copy2 from overwriting an existing input
+    # alias (which might itself be a hard link to an original).
+    with destination.open("xb"):
+        pass
+    try:
+        shutil.copy2(source, destination)
+        # Only a separately created copy may have its attributes changed.
+        if _is_read_only_file(destination):
+            mode = destination.stat().st_mode
+            os.chmod(destination, mode | stat.S_IWUSR)
+    except BaseException:
+        # copy2 can fail after creating data or copying read-only metadata.
+        # This path owns the new copy, never a hard link.
+        try:
+            if _is_read_only_file(destination):
+                mode = destination.stat().st_mode
+                os.chmod(destination, mode | stat.S_IWUSR)
+            destination.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def stage_unicode_source(path, work, number, feedback=None):
     """Return an ASCII-only PDAL path for a Unicode-named LAS/LAZ source.
 
@@ -139,19 +164,13 @@ def stage_unicode_source(path, work, number, feedback=None):
         )
     stage.mkdir(parents=True, exist_ok=True)
     destination = stage / f"input_{number:06d}{source.suffix.lower()}"
-    if destination.exists():
-        destination.unlink()
     if _is_read_only_file(source):
         say(
             feedback,
             "Read-only Unicode point input detected; copying it to "
             "the ASCII PDAL work area to preserve the original.",
         )
-        shutil.copy2(source, destination)
-        # copy2 preserves the source's read-only bit. Make only the temporary
-        # copy writable so Windows can remove it during cleanup.
-        mode = destination.stat().st_mode
-        os.chmod(destination, mode | stat.S_IWUSR)
+        _copy_staged_source(source, destination)
         method = "copy_read_only"
     else:
         try:
@@ -164,7 +183,7 @@ def stage_unicode_source(path, work, number, feedback=None):
                 "t input to the ASCII PDAL work area"
                 ": " + str(source),
             )
-            shutil.copy2(source, destination)
+            _copy_staged_source(source, destination)
             method = "copy"
     return str(destination), destination, method
 
@@ -178,10 +197,9 @@ def las_summary_crs(summary):
     )
 
 
-def inspect_sources(c, work, exe, osr, feedback):
+def inspect_sources(c, work, exe, osr, feedback, staged):
     target = crs_of(c["target_crs"], osr)
     records = []
-    staged = []
     for number, path in enumerate(c["inputs"]):
         say(feedback, "Selected point input: " + path)
         if c["input_type"] == "text":
@@ -251,7 +269,7 @@ def inspect_sources(c, work, exe, osr, feedback):
             bounds=list(transform_bounds(bounds, source, target, osr)),
         )
         records.append(record)
-    return records, staged
+    return records
 
 
 def point_halo(c):
@@ -408,47 +426,50 @@ def points_to_rasters(c, work, gdal, osr, feedback=None):
     match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", version)
     if not match or tuple(map(int, match.groups())) < (2, 9, 0):
         raise ValueError("PDAL >=2.9 is required for point processing")
-    # c['inputs'] is the validated QGIS selection.  Do not consult a config
-    # file, remembered path or test default at any point in point processing.
-    records, staged = inspect_sources(c, work, exe, osr, feedback)
-    (work / "point_sources.json").write_text(
-        json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    cell = c["cell_size"]
-    size = c["point_tile_size"]
-    span = cell * size
-    indices = set()
-    for record in records:
-        a, b, d, e = record["bounds"]
-        ix0, ix1 = math.floor(a / span), math.floor(d / span)
-        iy0, iy1 = math.floor(b / span), math.floor(e / span)
-        if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > c["max_input_files"]:
-            raise ValueError("Too many point DEM blocks")
-        indices.update(
-            (ix, iy)
-            for ix in range(ix0, ix1 + 1)
-            for iy in range(iy0, iy1 + 1)
-        )
-        if len(indices) > c["max_input_files"]:
-            raise ValueError("Too many point DEM blocks")
-    xs = [i for i, j in indices]
-    ys = [j for i, j in indices]
-    mosaic_pixels = (
-        (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) * size * size
-    )
-    if mosaic_pixels > c["max_pixels"]:
-        raise ValueError(
-            "Point output mosaic exceeds max_pix"
-            "els; reduce region or use coarser c"
-            "ells"
-        )
-    auto = c["input_type"] == "lidar" and c["lidar_mode"] == "auto"
-    buffer = point_halo(c) * cell
-    if (size + 2 * math.ceil(buffer / cell)) ** 2 > c["max_input_pixels"]:
-        raise ValueError("Buffered point block exceeds max_input_pixels")
-    outputs = []
-    empty = 0
+    # The caller owns staging paths from the start of inspection. A partial
+    # inspection must not lose the list when PDAL fails or is cancelled.
+    staged = []
     try:
+        # c['inputs'] is the validated QGIS selection.  Do not consult a config
+        # file, remembered path or test default during point processing.
+        records = inspect_sources(c, work, exe, osr, feedback, staged)
+        (work / "point_sources.json").write_text(
+            json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        cell = c["cell_size"]
+        size = c["point_tile_size"]
+        span = cell * size
+        indices = set()
+        for record in records:
+            a, b, d, e = record["bounds"]
+            ix0, ix1 = math.floor(a / span), math.floor(d / span)
+            iy0, iy1 = math.floor(b / span), math.floor(e / span)
+            if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > c["max_input_files"]:
+                raise ValueError("Too many point DEM blocks")
+            indices.update(
+                (ix, iy)
+                for ix in range(ix0, ix1 + 1)
+                for iy in range(iy0, iy1 + 1)
+            )
+            if len(indices) > c["max_input_files"]:
+                raise ValueError("Too many point DEM blocks")
+        xs = [i for i, j in indices]
+        ys = [j for i, j in indices]
+        mosaic_pixels = (
+            (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) * size * size
+        )
+        if mosaic_pixels > c["max_pixels"]:
+            raise ValueError(
+                "Point output mosaic exceeds max_pix"
+                "els; reduce region or use coarser c"
+                "ells"
+            )
+        auto = c["input_type"] == "lidar" and c["lidar_mode"] == "auto"
+        buffer = point_halo(c) * cell
+        if (size + 2 * math.ceil(buffer / cell)) ** 2 > c["max_input_pixels"]:
+            raise ValueError("Buffered point block exceeds max_input_pixels")
+        outputs = []
+        empty = 0
         for i, (ix, iy) in enumerate(sorted(indices)):
             cancelled(feedback)
             bounds = (ix * span, iy * span, (ix + 1) * span, (iy + 1) * span)
@@ -610,17 +631,28 @@ def points_to_rasters(c, work, gdal, osr, feedback=None):
             if auto:
                 cutfile.unlink()
     finally:
+        # Attempt every cleanup even if an individual unlink fails. Never
+        # chmod an alias, and never recursively delete unknown contents.
+        cleanup_errors = []
         for path in staged:
             try:
                 path.unlink()
             except FileNotFoundError:
                 pass
+            except OSError as exc:
+                cleanup_errors.append(f"{path}: {exc}")
         stage_dir = work / "pdal_ascii_inputs"
-        if stage_dir.is_dir():
-            try:
-                stage_dir.rmdir()
-            except OSError:
-                pass
+        try:
+            stage_dir.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            cleanup_errors.append(f"{stage_dir}: {exc}")
+        if cleanup_errors:
+            raise RuntimeError(
+                "PDAL temporary input cleanup failed: "
+                + "; ".join(cleanup_errors)
+            )
     return outputs, dict(
         sources=records,
         pdal_version=version.strip(),

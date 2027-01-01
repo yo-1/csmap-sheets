@@ -25,6 +25,7 @@ from qgis.core import (
     QgsProcessingOutputVectorLayer,
     QgsProcessingOutputFile,
     QgsProcessingContext,
+    QgsProcessingUtils,
     QgsProviderRegistry,
     QgsVariantUtils,
     QgsProcessingOutputFolder,
@@ -1713,12 +1714,13 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             else ""
         )
         if self.load_outputs and context.project() is not None:
-            load_items = [("CS_IMAGE", "CS方式立体図")]
+            hints = QgsProcessingUtils.LayerHint
+            load_items = [("CS_IMAGE", "CS方式立体図", hints.Raster)]
             if self.settings.get("sheets_enabled", True):
-                load_items.append(("SHEET_INDEX", "CS出力図郭"))
-            for key, label in load_items:
+                load_items.append(("SHEET_INDEX", "CS出力図郭", hints.Vector))
+            for key, label, hint in load_items:
                 details = QgsProcessingContext.LayerDetails(
-                    label, context.project(), key
+                    label, context.project(), key, hint
                 )
                 context.addLayerToLoadOnCompletion(outputs[key], details)
                 if key == "SHEET_INDEX":
