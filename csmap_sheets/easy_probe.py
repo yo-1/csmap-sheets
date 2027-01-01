@@ -91,22 +91,27 @@ def _probe_raster_files(files, result):
 
     resolutions = set()
     source_crs = None
-    consistent_crs = True
+    missing_crs = False
+    mixed_crs = False
+    unreadable = False
     for index, path in enumerate(files):
-        ds = gdal.Open(str(path))
+        try:
+            ds = gdal.Open(str(path))
+        except RuntimeError:
+            ds = None
         if ds is None or ds.RasterCount < 1:
-            consistent_crs = False
+            unreadable = True
             resolutions.add(None)
             result["warnings"].append("開けないファイルがあります: %s" % path.name)
             continue
         gt = ds.GetGeoTransform(can_return_null=True)
         srs = ds.GetSpatialRef()
         if srs is None:
-            consistent_crs = False
+            missing_crs = True
         elif source_crs is None:
             source_crs = srs.Clone()
         elif not source_crs.IsSame(srs):
-            consistent_crs = False
+            mixed_crs = True
         if gt and srs and srs.IsProjected():
             factor = srs.GetLinearUnits()
             resolutions.update(
@@ -142,10 +147,19 @@ def _probe_raster_files(files, result):
                         or hi > result["elevation_max"]):
                     result["elevation_max"] = hi
         ds = None
-    result["embedded_input_crs"] = consistent_crs and source_crs is not None
+    result["raster_crs_state"] = (
+        "unreadable" if unreadable else "mixed" if mixed_crs else
+        "missing" if missing_crs or source_crs is None else "embedded"
+    )
+    result["embedded_input_crs"] = result["raster_crs_state"] == "embedded"
     if not result["embedded_input_crs"]:
-        result.update(crs_epsg=None, crs_label=None)
-        result["warnings"].append("入力座標系が不明、または混在しています。")
+        result.update(crs_epsg=None, crs_label=None, crs_reason=None)
+        if unreadable:
+            result["warnings"].append("開けないラスタがあります。")
+        if missing_crs:
+            result["warnings"].append("入力座標系が未定義のラスタがあります。")
+        if mixed_crs:
+            result["warnings"].append("入力ラスタの座標系が混在しています。")
     if None in resolutions:
         result["warnings"].append(
             "メートル単位の入力解像度を確認できません。"
@@ -282,19 +296,26 @@ def _las_elevation_range(files, result):
 def _probe_las_crs(files, result):
     from tempfile import TemporaryDirectory
     from osgeo import osr
-    from .engine.point_inputs import executable, las_summary_crs, run_process
+    from .engine.point_inputs import (
+        executable, las_summary_crs, run_process, stage_unicode_source,
+    )
 
     result["las_crs_state"] = "unknown"
-    exe = executable({"pdal_path": ""})
     known = []
     missing = 0
-    with TemporaryDirectory() as directory:
-        log = Path(directory) / "summary.json"
-        for path in files:
-            data = run_process(
-                exe, ["info", "--summary", str(path)], log, json_output=True
-            )
-            value = las_summary_crs(data["summary"])
+    try:
+        exe = executable({"pdal_path": ""})
+        for number, path in enumerate(files):
+            # Release each temporary input immediately, including on failure.
+            with TemporaryDirectory(prefix="csmap_las_") as directory:
+                read_path, _, _ = stage_unicode_source(
+                    path, Path(directory), number
+                )
+                data = run_process(
+                    exe, ["info", "--summary", read_path],
+                    Path(directory) / "summary.json", json_output=True
+                )
+                value = las_summary_crs(data["summary"])
             if not value:
                 missing += 1
                 continue
@@ -303,6 +324,12 @@ def _probe_las_crs(files, result):
                 return
             if not known or not known[0].IsSame(srs):
                 known.append(srs)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        result["las_crs_state"] = "read_error"
+        result.setdefault("warnings", []).append(
+            "PDALによる点群の読み取りに失敗しました: %s" % exc
+        )
+        return
     if not known:
         result["las_crs_state"] = "missing"
     elif missing or len(known) > 1:

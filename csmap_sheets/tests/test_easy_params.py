@@ -209,6 +209,50 @@ class EasyProbeTests(unittest.TestCase):
                         _probe_las_crs(["a.las", "b.laz"], result)
                 self.assertEqual(result["las_crs_state"], expected)
 
+    def test_las_probe_stages_unicode_paths_and_cleans_up(self):
+        try:
+            from osgeo import osr
+        except ImportError:
+            self.skipTest("GDAL is not installed")
+        from csmap_sheets.easy_probe import _probe_las_crs
+
+        module = "csmap_sheets.engine.point_inputs"
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(32654)
+        with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
+            folder = Path(tmp) / "山林"
+            folder.mkdir()
+            names = [Path(tmp) / "normal.las", folder / "点群.laz"]
+            for path in names:
+                path.write_bytes(b"test points")
+            staged = []
+
+            def pdal(_exe, args, _log, **_kwargs):
+                read_path = Path(args[-1])
+                self.assertTrue(str(read_path).isascii())
+                self.assertEqual(read_path.read_bytes(), b"test points")
+                if read_path not in names:
+                    staged.append(read_path)
+                return {"summary": {"srs": {"wkt": srs.ExportToWkt()}}}
+
+            with patch(module + ".executable", return_value="pdal"):
+                with patch(module + ".run_process", side_effect=pdal):
+                    for path in names:
+                        result = {}
+                        _probe_las_crs([path], result)
+                        self.assertEqual(result["las_crs_state"], "embedded")
+                with patch(module + ".run_process",
+                           side_effect=RuntimeError("PDAL unavailable")):
+                    result = {}
+                    _probe_las_crs([names[1]], result)
+                    self.assertEqual(result["las_crs_state"], "read_error")
+                    self.assertIn("PDAL", result["warnings"][0])
+            self.assertEqual(len(staged), 1)
+            self.assertFalse(staged[0].exists())
+            self.assertFalse(staged[0].parent.parent.exists())
+            for path in names:
+                self.assertEqual(path.read_bytes(), b"test points")
+
     def test_text_probe_samples_elevation(self):
         try:
             from osgeo import osr  # noqa: F401
@@ -290,7 +334,19 @@ class EasyProbeTests(unittest.TestCase):
             ds = None
             result = probe_input("raster", tmp)
             self.assertFalse(result["embedded_input_crs"])
+            self.assertEqual(result["raster_crs_state"], "mixed")
             self.assertIsNone(result["crs_epsg"])
+            self.assertEqual(set(Path(tmp).iterdir()), {path, other})
+
+            # One missing CRS is not a mixed pair of known CRSs.
+            ds = gdal.Open(str(path), gdal.GA_Update)
+            ds.SetProjection("")
+            ds = None
+            result = probe_input("raster", tmp)
+            self.assertFalse(result["embedded_input_crs"])
+            self.assertEqual(result["raster_crs_state"], "missing")
+            self.assertIsNone(result["crs_epsg"])
+            self.assertTrue(any("未定義" in w for w in result["warnings"]))
             self.assertEqual(set(Path(tmp).iterdir()), {path, other})
 
 

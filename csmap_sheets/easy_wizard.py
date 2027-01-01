@@ -282,10 +282,24 @@ class _InputPage(QWizardPage):
                     return False
                 self.probe["las_input_epsg"] = int(epsg)
             elif state != "embedded":
-                self.input_error.setText(
-                    "点群の入力座標系が混在、または判定できません。"
-                    "同一座標系の点群に分け、PDALとヘッダーを確認してください。"
-                )
+                if state == "mixed":
+                    message = (
+                        "点群の入力座標系が混在しています。"
+                        "同一の座標系の点群に分けてください。"
+                    )
+                elif state == "read_error":
+                    message = (
+                        "PDALで点群を読み取れません。PDALの導入、"
+                        "ファイルの読み取り権限、一時フォルダーを確認してください。"
+                        "日本語パスが原因の場合は英数字のみの場所に"
+                        "入力のコピーを置いて再選択してください。"
+                    )
+                else:
+                    message = (
+                        "点群の入力座標系を判定できません。"
+                        "点群ヘッダーの座標系を確認してください。"
+                    )
+                self.input_error.setText(message)
                 return False
         if self.output_resolution() <= 0:
             QMessageBox.warning(
@@ -401,7 +415,11 @@ class _ConfirmPage(QWizardPage):
             if probe.get("crs_reason"):
                 lines.append("　（%s）" % probe["crs_reason"])
         else:
-            lines.append("座標系：判定できませんでした。下で選んでください。")
+            if (wizard.selected_format() == "raster"
+                    and not probe.get("embedded_input_crs")):
+                lines.append("入力座標系：未確認（下の注意を確認してください）")
+            else:
+                lines.append("出力座標系：判定できませんでした。下で選んでください。")
             if probe.get("crs_reason"):
                 lines.append("　（%s）" % probe["crs_reason"])
         selected = wizard.input_page.resolution_spin.value()
@@ -461,7 +479,31 @@ class _ConfirmPage(QWizardPage):
                 % (zone_label(zone), epsg_for_zone(zone, datum))
             )
         if not self.input_crs_ready():
-            lines.append("戻って入力データの座標系を指定してください。")
+            if wizard.selected_format() == "raster":
+                state = probe.get("raster_crs_state")
+                if state == "missing":
+                    lines.append(
+                        "入力ラスタに座標系が設定されていません。"
+                        "データの提供元に正しい座標系を確認してください。"
+                        "QGISの処理ツールボックス「投影法の割り当て」"
+                        "（Assign projection）で入力のコピーに座標系を"
+                        "設定し、戻ってコピーのフォルダーを選んでください。"
+                    )
+                elif state == "mixed":
+                    lines.append(
+                        "入力ラスタの座標系が混在しています。"
+                        "同じ座標系のラスタを別フォルダーにまとめ、"
+                        "戻って選び直してください。"
+                    )
+                else:
+                    lines.append(
+                        "入力ラスタを確認できません。QGISで開けるか、"
+                        "座標系が正しく設定されているか確認し、"
+                        "戻って入力フォルダーを選び直してください。"
+                    )
+                lines.append("出力座標系の変更では解消しません。")
+            else:
+                lines.append("戻って入力データの座標系を指定してください。")
         if self._invalid_sheet_cell():
             lines.append(
                 "5000図郭の幅と高さを割り切れる出力セルサイズを"

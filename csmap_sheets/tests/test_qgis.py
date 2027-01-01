@@ -43,6 +43,35 @@ class QgisTests(unittest.TestCase):
         self.assertEqual(build_parameters(selected)["POINT_RADIUS_MODE"], 0)
         wizard.close()
 
+    def test_easy_wizard_raster_crs_guidance_and_safe_stop(self):
+        from csmap_sheets.easy_wizard import EasyWizard
+
+        wizard = EasyWizard()
+        wizard.purpose_page.format_buttons["raster"].setChecked(True)
+        wizard.input_page.initializePage()
+        wizard.input_page.resolution_spin.setValue(1.0)
+        page = wizard.confirm_page
+        page.zone_combo.setCurrentIndex(9)
+        page.metres_check.setChecked(True)
+        for state, expected in (
+            ("missing", "Assign projection"),
+            ("mixed", "同じ座標系のラスタを別フォルダー"),
+            ("unreadable", "QGISで開けるか"),
+        ):
+            with self.subTest(state=state):
+                page.probe = {
+                    "file_count": 1, "embedded_input_crs": False,
+                    "raster_crs_state": state,
+                }
+                self.assertFalse(page.isComplete())
+                summary = page._summary_text()
+                self.assertIn(expected, summary)
+                self.assertIn("出力座標系の変更では解消しません", summary)
+                self.assertNotIn("戻って入力データの座標系を指定", summary)
+        page.probe = {"file_count": 1, "embedded_input_crs": True}
+        self.assertTrue(page.isComplete())
+        wizard.close()
+
     def test_profile_widget_confirms_normalized_path_and_cancellation(self):
         import tempfile
         from pathlib import Path
