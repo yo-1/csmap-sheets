@@ -1,5 +1,6 @@
 """「かんたん作成」のパラメータ組み立てと入力確認のテスト。"""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -252,6 +253,76 @@ class EasyProbeTests(unittest.TestCase):
             self.assertFalse(staged[0].parent.parent.exists())
             for path in names:
                 self.assertEqual(path.read_bytes(), b"test points")
+
+    def test_las_probe_unicode_temp_and_input(self):
+        try:
+            from osgeo import osr
+        except ImportError:
+            self.skipTest("GDAL is not installed")
+        from csmap_sheets.easy_probe import _probe_las_crs
+
+        module = "csmap_sheets.engine.point_inputs"
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(32654)
+        with tempfile.TemporaryDirectory(prefix="csmap_probe_") as tmp:
+            root = Path(tmp)
+            unicode_temp = root / "一時"
+            ascii_temp = root / "fallback"
+            unicode_temp.mkdir()
+            ascii_temp.mkdir()
+            paths = [root / "normal.las", root / "点群.laz"]
+            for path in paths:
+                path.write_bytes(b"test points")
+
+            def pdal(_exe, args, _log, **_kwargs):
+                path = Path(args[-1])
+                self.assertTrue(str(path).isascii())
+                self.assertEqual(path.read_bytes(), b"test points")
+                return {"summary": {"srs": {"wkt": srs.ExportToWkt()}}}
+
+            for primary in (ascii_temp, unicode_temp):
+                env = {"TEMP": str(primary), "TMP": str(ascii_temp)}
+                with patch.dict(os.environ, env, clear=True):
+                    with patch("tempfile.tempdir", str(primary)):
+                        with patch(module + ".executable",
+                                   return_value="pdal"):
+                            with patch(module + ".run_process",
+                                       side_effect=pdal):
+                                for path in paths:
+                                    result = {}
+                                    _probe_las_crs([path], result)
+                                    self.assertEqual(
+                                        result["las_crs_state"], "embedded"
+                                    )
+                self.assertEqual(list(primary.iterdir()), [])
+                self.assertEqual(list(ascii_temp.iterdir()), [])
+            # Force hardlink failure, then a PDAL failure during the copy
+            # fallback. The source and both temporary roots must survive.
+            env = {"TEMP": str(unicode_temp), "TMP": str(ascii_temp)}
+            with patch.dict(os.environ, env, clear=True):
+                with patch("tempfile.tempdir", str(unicode_temp)):
+                    with patch(module + ".executable", return_value="pdal"):
+                        with patch(module + ".os.link", side_effect=OSError):
+                            with patch(module + ".run_process",
+                                       side_effect=RuntimeError("PDAL error")):
+                                result = {}
+                                _probe_las_crs([paths[1]], result)
+                                self.assertEqual(
+                                    result["las_crs_state"], "read_error"
+                                )
+            self.assertEqual(list(ascii_temp.iterdir()), [])
+            self.assertEqual(list(unicode_temp.iterdir()), [])
+            for path in paths:
+                self.assertEqual(path.read_bytes(), b"test points")
+
+            with patch.dict(os.environ, {"TEMP": str(unicode_temp)},
+                            clear=True):
+                with patch("tempfile.tempdir", str(unicode_temp)):
+                    with patch(module + ".executable", return_value="pdal"):
+                        result = {}
+                        _probe_las_crs([paths[1]], result)
+            self.assertEqual(result["las_crs_state"], "read_error")
+            self.assertIn("TEMP/TMP", result["warnings"][0])
 
     def test_text_probe_samples_elevation(self):
         try:

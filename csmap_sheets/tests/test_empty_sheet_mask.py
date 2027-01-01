@@ -160,7 +160,9 @@ class EmptySheetMaskTests(unittest.TestCase):
         from osgeo import gdal, ogr, osr
         self.out.mkdir()
         summary = {}
-        with patch.object(gdal, "Warp", return_value=None):
+        # A Mock stores the source GDAL dataset in call_args and can
+        # keep dem.tif locked on Windows after the simulated failure.
+        with patch.object(gdal, "Warp", new=lambda *args, **kwargs: None):
             with self.assertRaisesRegex(RuntimeError, "DEM warp failed"):
                 pipeline.render_sheets(self.source, self.out, self.c,
                                        gdal, ogr, osr, self.feedback, summary)

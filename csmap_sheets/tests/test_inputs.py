@@ -639,9 +639,14 @@ class InputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "grid.csv"
             p.write_text("X,Y,Z\n10,20,100\n11,20,101\n10,21,110\n")
+            captured = []
+
+            def write(_path, array, gt, _crs, _gdal):
+                captured.append((np.array(array, copy=True), gt))
+
             with (
                 patch.object(inputs, "crs_of", return_value=SRS()),
-                patch.object(inputs, "raster_write") as write,
+                patch.object(inputs, "raster_write", new=write),
             ):
                 inputs.text_grid(
                     p,
@@ -650,8 +655,8 @@ class InputTests(unittest.TestCase):
                     None,
                     None,
                 )
-                a = write.call_args.args[1]
-                gt = write.call_args.args[2]
+                a, gt = captured[0]
+                self.assertFalse((Path(tmp) / "grid.tif.grid.bin").exists())
                 np.testing.assert_array_equal(
                     a, [[110, inputs.NODATA], [100, 101]]
                 )

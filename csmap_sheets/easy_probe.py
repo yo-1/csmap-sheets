@@ -293,8 +293,43 @@ def _las_elevation_range(files, result):
         result["elevation_note"] = "LASヘッダーの全点範囲（樹木・建物を含む）"
 
 
+def _las_probe_workspace(path):
+    """Use an ASCII staging path when the source needs a PDAL alias.
+
+    The default TEMP can contain a Japanese Windows user name. Try existing
+    temporary roots only; do not change the environment or write beside
+    source data. TemporaryDirectory owns creation and cleanup.
+    """
+    from tempfile import TemporaryDirectory, gettempdir
+
+    if str(Path(path).resolve()).isascii():
+        return TemporaryDirectory(prefix="csmap_las_")
+    candidates = [gettempdir(), os.environ.get("TEMP"), os.environ.get("TMP")]
+    for name in ("LOCALAPPDATA", "SystemRoot"):
+        root = os.environ.get(name)
+        if root:
+            candidates.append(Path(root) / "Temp")
+    seen = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            root = Path(candidate).resolve()
+            if root in seen or not str(root).isascii() or not root.is_dir():
+                continue
+            seen.add(root)
+            return TemporaryDirectory(prefix="csmap_las_", dir=str(root))
+        except OSError:
+            continue
+    raise ValueError(
+        "点群の日本語パスを回避する英数字のみの一時フォルダーを"
+        "確保できません。点群のコピーを英数字のみのパスに置くか、"
+        "書き込み可能な英数字のみの一時フォルダー（TEMP/TMP）を"
+        "設定してからQGISを起動し直してください。"
+    )
+
+
 def _probe_las_crs(files, result):
-    from tempfile import TemporaryDirectory
     from osgeo import osr
     from .engine.point_inputs import (
         executable, las_summary_crs, run_process, stage_unicode_source,
@@ -307,7 +342,7 @@ def _probe_las_crs(files, result):
         exe = executable({"pdal_path": ""})
         for number, path in enumerate(files):
             # Release each temporary input immediately, including on failure.
-            with TemporaryDirectory(prefix="csmap_las_") as directory:
+            with _las_probe_workspace(path) as directory:
                 read_path, _, _ = stage_unicode_source(
                     path, Path(directory), number
                 )
