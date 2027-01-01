@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -196,13 +197,13 @@ class InputTests(unittest.TestCase):
             self.assertIn(method, ("hardlink", "copy"))
             staged_path.unlink()
 
-    def test_read_only_unicode_lidar_is_copied_and_original_stays_read_only(self):
+    def test_read_only_unicode_lidar_copy_preserves_original(self):
         with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
             root = Path(tmp)
             source = root / "読み取り専用点群.laz"
             source.write_bytes(b"read-only point cloud")
             original_mode = source.stat().st_mode
-            source.chmod(original_mode & ~__import__("stat").S_IWUSR)
+            source.chmod(original_mode & ~stat.S_IWUSR)
             before = source.read_bytes()
 
             staged, staged_path, method = points.stage_unicode_source(
@@ -212,6 +213,7 @@ class InputTests(unittest.TestCase):
             self.assertEqual(method, "copy_read_only")
             self.assertEqual(Path(staged).read_bytes(), before)
             self.assertIsNotNone(staged_path)
+            self.assertFalse(points._is_read_only_file(staged_path))
             self.assertTrue(
                 points._is_read_only_file(source),
                 "staging must not clear the original read-only attribute",
@@ -225,11 +227,15 @@ class InputTests(unittest.TestCase):
             root = Path(tmp)
             source = root / "読み取り専用点群.laz"
             source.write_bytes(b"read-only point cloud")
-            source.chmod(source.stat().st_mode & ~__import__("stat").S_IWUSR)
+            source.chmod(source.stat().st_mode & ~stat.S_IWUSR)
             before = source.read_bytes()
             original_mode = source.stat().st_mode
 
-            with patch.object(points.shutil, "copy2", side_effect=OSError("copy failed")):
+            with patch.object(
+                points.shutil,
+                "copy2",
+                side_effect=OSError("copy failed"),
+            ):
                 with self.assertRaisesRegex(OSError, "copy failed"):
                     points.stage_unicode_source(source, root / "work", 0)
 
