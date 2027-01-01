@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess  # nosec B404: PDAL CLI requires an external process
 import time
 
@@ -101,12 +102,28 @@ def transform_bounds(bounds, source, target, osr):
     return tuple(b)
 
 
+def _is_read_only_file(path):
+    """Return whether the file has a read-only attribute or no write bits.
+
+    On Windows, st_file_attributes exposes FILE_ATTRIBUTE_READONLY.  The
+    permission-bit check also covers POSIX files and Windows stat results.
+    """
+    info = Path(path).stat()
+    attributes = getattr(info, "st_file_attributes", 0)
+    if attributes & 0x01:  # FILE_ATTRIBUTE_READONLY
+        return True
+    return not bool(
+        info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+    )
+
+
 def stage_unicode_source(path, work, number, feedback=None):
     """Return an ASCII-only PDAL path for a Unicode-named LAS/LAZ source.
 
     Some Windows PDAL builds still pass reader filenames through the active
-    multibyte code page.  Keep the original path for provenance, but give PDAL
-    an ASCII hard link (or a copy when a hard link is not possible).
+    multibyte code page. Keep the original path for provenance. Writable
+    inputs may use a hard link; read-only inputs must be copied so cleanup
+    cannot change attributes on the original file (hard links share metadata).
     """
     source = Path(path).resolve()
     if str(source).isascii():
@@ -124,18 +141,31 @@ def stage_unicode_source(path, work, number, feedback=None):
     destination = stage / f"input_{number:06d}{source.suffix.lower()}"
     if destination.exists():
         destination.unlink()
-    try:
-        os.link(source, destination)
-        method = "hardlink"
-    except OSError:
+    if _is_read_only_file(source):
         say(
             feedback,
-            "Unicode path detected; copying poin"
-            "t input to the ASCII PDAL work area"
-            ": " + str(source),
+            "Read-only Unicode point input detected; copying it to "
+            "the ASCII PDAL work area to preserve the original.",
         )
         shutil.copy2(source, destination)
-        method = "copy"
+        # copy2 preserves the source's read-only bit. Make only the temporary
+        # copy writable so Windows can remove it during cleanup.
+        mode = destination.stat().st_mode
+        os.chmod(destination, mode | stat.S_IWUSR)
+        method = "copy_read_only"
+    else:
+        try:
+            os.link(source, destination)
+            method = "hardlink"
+        except OSError:
+            say(
+                feedback,
+                "Unicode path detected; copying poin"
+                "t input to the ASCII PDAL work area"
+                ": " + str(source),
+            )
+            shutil.copy2(source, destination)
+            method = "copy"
     return str(destination), destination, method
 
 
