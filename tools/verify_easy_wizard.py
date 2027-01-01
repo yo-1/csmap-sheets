@@ -168,6 +168,19 @@ def main(screenshot_dir):
         }
         assert manifest2["status"] == "completed"
         assert manifest2["sheets"]["written"] >= 1
+        wizard.back()
+        wizard.back()
+        wizard.back()
+        wizard.purpose_page.format_buttons["forest"].setChecked(True)
+        wizard.next()
+        assert wizard.input_page.zone_combo.currentData() is None
+        wizard.next()
+        wizard.next()
+        wizard.confirm_page.metres_check.setChecked(True)
+        assert wizard.confirm_page.isComplete()
+        forest = build_parameters(wizard.selection())
+        assert forest["CRS"] == "EPSG:6677"
+        assert "INPUT_CRS" not in forest
         wizard.close()
 
     plugin.unload()

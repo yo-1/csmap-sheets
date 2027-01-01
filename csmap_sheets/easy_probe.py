@@ -90,13 +90,23 @@ def _probe_raster_files(files, result):
     from .engine.pipeline import _jpr_zone_of, infer_target_crs_from_raster
 
     resolutions = set()
-    for path in files[:STATS_FILE_LIMIT]:
+    source_crs = None
+    consistent_crs = True
+    for index, path in enumerate(files):
         ds = gdal.Open(str(path))
         if ds is None or ds.RasterCount < 1:
+            consistent_crs = False
+            resolutions.add(None)
             result["warnings"].append("開けないファイルがあります: %s" % path.name)
             continue
         gt = ds.GetGeoTransform(can_return_null=True)
         srs = ds.GetSpatialRef()
+        if srs is None:
+            consistent_crs = False
+        elif source_crs is None:
+            source_crs = srs.Clone()
+        elif not source_crs.IsSame(srs):
+            consistent_crs = False
         if gt and srs and srs.IsProjected():
             factor = srs.GetLinearUnits()
             resolutions.update(
@@ -115,6 +125,8 @@ def _probe_raster_files(files, result):
                 result["crs_reason"] = "入力ファイルの座標系から判定しました。"
             else:
                 result["crs_reason"] = reason
+        if index >= STATS_FILE_LIMIT:
+            continue
         band = ds.GetRasterBand(1)
         try:
             stats = band.ComputeRasterMinMax(True)
@@ -130,6 +142,10 @@ def _probe_raster_files(files, result):
                         or hi > result["elevation_max"]):
                     result["elevation_max"] = hi
         ds = None
+    result["embedded_input_crs"] = consistent_crs and source_crs is not None
+    if not result["embedded_input_crs"]:
+        result.update(crs_epsg=None, crs_label=None)
+        result["warnings"].append("入力座標系が不明、または混在しています。")
     if None in resolutions:
         result["warnings"].append(
             "メートル単位の入力解像度を確認できません。"
@@ -306,6 +322,8 @@ def probe_input(fmt, folder, zone=None, datum="jgd2011"):
             ]
             if tiffs:
                 _probe_raster_files(tiffs, result)
+                if len(tiffs) != len(files):
+                    result["embedded_input_crs"] = False
             if result["crs_epsg"] is None:
                 _probe_with_zone_inference(
                     fmt, folder, result, input_crs_wkt

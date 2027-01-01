@@ -29,6 +29,7 @@ from qgis.PyQt.QtWidgets import (
 
 from .easy_params import (
     FORMATS, PURPOSES, RESOLUTION_PRESETS, TONES, zone_label,
+    build_parameters, epsg_for_zone,
 )
 from .easy_probe import probe_input
 from .engine.map_sheets import dimensions
@@ -235,6 +236,13 @@ class _InputPage(QWizardPage):
                   if fmt in ("text", "forest") else None),
             datum=self.datum_combo.currentData(),
         )
+        if not self.probe.get("file_count"):
+            QMessageBox.warning(
+                self, "かんたん作成",
+                "指定の入力形式に合うファイルがありません。"
+                "形式とフォルダーを確認してください。",
+            )
+            return False
         if fmt != "lidar" and not self.resolution_manual:
             detected = self.probe.get("resolution")
             self.resolution_spin.setValue(
@@ -313,15 +321,23 @@ class _ConfirmPage(QWizardPage):
         layout.addWidget(self.metres_check)
         layout.addStretch(1)
         self.metres_check.toggled.connect(self.completeChanged.emit)
-        self.zone_combo.currentIndexChanged.connect(
-            lambda _index: self.completeChanged.emit()
-        )
+        self.zone_combo.currentIndexChanged.connect(self._refresh_summary)
+        self.datum_combo.currentIndexChanged.connect(self._refresh_summary)
+
+    def _refresh_summary(self):
+        self.summary.setText(self._summary_text())
+        self.completeChanged.emit()
 
     def initializePage(self):
         wizard = self.wizard_ref
         self.probe = wizard.input_page.probe
-        self.summary.setText(self._summary_text())
-        self.completeChanged.emit()
+        source = (
+            wizard.selected_format(), wizard.input_page.folder_edit.text()
+        )
+        if source != getattr(self, "_output_zone_source", None):
+            self._output_zone_source = source
+            self.zone_combo.setCurrentIndex(0)
+        self._refresh_summary()
 
     def _summary_text(self):
         wizard = self.wizard_ref
@@ -396,6 +412,14 @@ class _ConfirmPage(QWizardPage):
         )
         for warning in probe.get("warnings", []):
             lines.append("注意：%s" % warning)
+        zone, datum = self.output_zone()
+        if zone is not None:
+            lines.append(
+                "出力座標系：%s（EPSG:%d）"
+                % (zone_label(zone), epsg_for_zone(zone, datum))
+            )
+        if not self.input_crs_ready():
+            lines.append("戻って入力データの座標系を指定してください。")
         if self._invalid_sheet_cell():
             lines.append(
                 "5000図郭の幅と高さを割り切れる出力セルサイズを"
@@ -414,20 +438,45 @@ class _ConfirmPage(QWizardPage):
             or round(cols) * round(rows) > 100000000
         )
 
-    def isComplete(self):
-        if not self.metres_check.isChecked() or self._invalid_sheet_cell():
-            return False
-        if self.probe and self.probe.get("file_count", 0) == 0:
-            return False
-        # 座標系が判定できず、手でも選んでいない場合は進ませない。
-        # テキスト・森林成果は入力画面で系を選んでいるので判定済み扱い。
+    def output_zone(self):
+        zone = self.zone_combo.currentData()
+        if zone is not None:
+            return zone, self.datum_combo.currentData()
+        epsg = (self.probe or {}).get("crs_epsg")
+        if epsg and 6669 <= epsg <= 6687:
+            return epsg - 6668, "jgd2011"
+        if epsg and 2443 <= epsg <= 2461:
+            return epsg - 2442, "jgd2000"
+        return None, None
+
+    def input_crs_ready(self):
         wizard = self.wizard_ref
-        if (wizard.selected_format() in ("text", "forest")
-                and wizard.input_page.zone_combo.currentData() is not None):
+        fmt = wizard.selected_format()
+        if fmt not in ("text", "forest"):
             return True
-        if self.zone_combo.currentData() is not None:
-            return True
-        return bool(self.probe and self.probe.get("crs_epsg"))
+        return (
+            wizard.input_page.zone_combo.currentData() is not None
+            or (fmt == "forest" and bool(
+                (self.probe or {}).get("embedded_input_crs")
+            ))
+        )
+
+    def isComplete(self):
+        return (
+            self.metres_check.isChecked()
+            and bool((self.probe or {}).get("file_count"))
+            and self.input_crs_ready()
+            and self.output_zone()[0] is not None
+            and not self._invalid_sheet_cell()
+        )
+
+    def validatePage(self):
+        try:
+            build_parameters(self.wizard_ref.selection())
+        except ValueError as exc:
+            QMessageBox.warning(self, "かんたん作成", str(exc))
+            return False
+        return self.isComplete()
 
 
 class EasyWizard(QWizard):
@@ -464,21 +513,30 @@ class EasyWizard(QWizard):
 
     def selection(self):
         fmt = self.selected_format()
-        zone = self.confirm_page.zone_combo.currentData()
-        datum = self.confirm_page.datum_combo.currentData()
-        if zone is None and fmt in ("text", "forest"):
-            zone = self.input_page.zone_combo.currentData()
-            datum = self.input_page.datum_combo.currentData()
+        zone, datum = self.confirm_page.output_zone()
+        embedded = fmt == "forest" and bool(
+            (self.confirm_page.probe or {}).get("embedded_input_crs")
+        )
+        input_zone = self.input_page.zone_combo.currentData()
+        input_epsg = None
+        if (fmt in ("text", "forest") and input_zone is not None
+                and not embedded):
+            input_epsg = epsg_for_zone(
+                input_zone, self.input_page.datum_combo.currentData()
+            )
+        resolution = self.input_page.resolution_spin.value()
         return {
             "purpose": self.selected_purpose(),
             "format": fmt,
             "input_folder": self.input_page.folder_edit.text().strip(),
-            "resolution": self.input_page.resolution_spin.value(),
+            "resolution": resolution or self.input_page.output_resolution(),
             "output_resolution": self.input_page.output_resolution(),
             "tone": self.selected_tone(),
             "output_folder": self.output_page.folder_edit.text().strip(),
             "metres_confirmed": self.confirm_page.metres_check.isChecked(),
             "zone": zone,
             "datum": datum,
+            "input_epsg": input_epsg,
+            "embedded_input_crs": embedded,
             "text_axes": _selected(self.input_page.axes_buttons),
         }

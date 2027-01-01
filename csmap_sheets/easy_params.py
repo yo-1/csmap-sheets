@@ -120,7 +120,10 @@ def build_parameters(selection):
     zone = selection.get("zone")
     datum = selection.get("datum", "jgd2011")
     epsg = epsg_for_zone(zone, datum) if zone is not None else None
-    if fmt[0] in ("text", "forest") and epsg is None:
+    input_epsg = selection.get("input_epsg", epsg)
+    if fmt[0] in ("text", "forest") and input_epsg is None and not (
+        fmt[0] == "forest" and selection.get("embedded_input_crs")
+    ):
         raise ValueError(
             "標高テキストと森林航空レーザ成果では、座標系（平面直角座標系の系）"
             "を選んでください。"
@@ -184,8 +187,6 @@ def build_parameters(selection):
         )
     if epsg is not None:
         params["CRS"] = "EPSG:%d" % epsg
-        # テキスト・森林成果・点群は入力座標系としても同じ系を渡す。
-        # ラスタと地理院DEMは入力側の座標系情報を使うため渡さない。
-        if fmt[0] in ("text", "forest", "lidar"):
-            params["INPUT_CRS"] = "EPSG:%d" % epsg
+    if input_epsg is not None and fmt[0] in ("text", "forest"):
+        params["INPUT_CRS"] = "EPSG:%d" % input_epsg
     return params

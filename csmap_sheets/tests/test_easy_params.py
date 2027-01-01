@@ -122,6 +122,23 @@ class EasyParamsTests(unittest.TestCase):
         self.assertEqual(params["CRS"], "EPSG:2446")
         self.assertNotIn("INPUT_CRS", params)
 
+    def test_output_zone_does_not_override_las_input_coordinates(self):
+        params = build_parameters(selection(format="lidar", zone=4))
+        self.assertEqual(params["CRS"], "EPSG:6672")
+        self.assertNotIn("INPUT_CRS", params)
+
+    def test_forest_embedded_and_explicit_input_crs(self):
+        params = build_parameters(selection(
+            format="forest", zone=9, input_epsg=None, embedded_input_crs=True
+        ))
+        self.assertEqual(params["CRS"], "EPSG:6677")
+        self.assertNotIn("INPUT_CRS", params)
+        params = build_parameters(selection(
+            format="forest", zone=9, input_epsg=2451
+        ))
+        self.assertEqual(params["INPUT_CRS"], "EPSG:2451")
+        self.assertEqual(params["CRS"], "EPSG:6677")
+
     def test_metres_confirmation_is_required(self):
         with self.assertRaises(ValueError):
             build_parameters(selection(metres_confirmed=False))

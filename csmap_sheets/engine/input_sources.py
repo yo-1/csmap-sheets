@@ -1039,6 +1039,14 @@ def prepare_inputs(c, work, gdal, osr, feedback=None):
                 from point_inputs import points_to_rasters
             outputs, detail = points_to_rasters(c, work, gdal, osr, feedback)
             report.update(detail)
+            if (not outputs and c["input_type"] == "lidar"
+                    and c["lidar_mode"] == "classified"):
+                codes = ", ".join(str(code) for code in c["ground_classes"])
+                raise ValueError(
+                    "指定した地表面分類コード（%s）で有効なDEMを"
+                    "作成できませんでした。点群の分類と出力範囲を"
+                    "確認してください。" % codes
+                )
         elif c["input_type"] == "forest":
             expanded, archives = expand_sources(c["inputs"], work)
             records = classify_sources(expanded)
