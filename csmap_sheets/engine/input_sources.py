@@ -541,9 +541,14 @@ def discover(inputs, base_dir, c, feedback=None):
                 f"入力パス確認: {p}", lambda: os.stat(str(p)).st_mode, feedback
             )
             matches = [p]
-        except FileNotFoundError:
+        except OSError as exc:
+            magic = glob.has_magic(str(p))
+            if not isinstance(exc, FileNotFoundError) and not (
+                magic and getattr(exc, "winerror", None) == 123
+            ):
+                raise
             mode = None
-            if glob.has_magic(str(p)):
+            if magic:
                 matches = [
                     Path(x)
                     for x in _network_call(

@@ -120,7 +120,9 @@ def build_parameters(selection):
     zone = selection.get("zone")
     datum = selection.get("datum", "jgd2011")
     epsg = epsg_for_zone(zone, datum) if zone is not None else None
-    input_epsg = selection.get("input_epsg", epsg)
+    input_epsg = selection.get(
+        "input_epsg", None if fmt[0] == "lidar" else epsg
+    )
     if fmt[0] in ("text", "forest") and input_epsg is None and not (
         fmt[0] == "forest" and selection.get("embedded_input_crs")
     ):
@@ -187,6 +189,6 @@ def build_parameters(selection):
         )
     if epsg is not None:
         params["CRS"] = "EPSG:%d" % epsg
-    if input_epsg is not None and fmt[0] in ("text", "forest"):
+    if input_epsg is not None and fmt[0] in ("text", "forest", "lidar"):
         params["INPUT_CRS"] = "EPSG:%d" % input_epsg
     return params

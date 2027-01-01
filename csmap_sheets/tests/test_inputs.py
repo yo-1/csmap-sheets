@@ -66,6 +66,25 @@ def xml(
 
 
 class InputTests(unittest.TestCase):
+    def test_windows_invalid_name_for_wildcard_still_expands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dem_01.tif"
+            source.touch()
+            pattern = str(source.with_name("dem_*.tif"))
+            real_stat = inputs.os.stat
+
+            def windows_stat(path, *args, **kwargs):
+                if os.fspath(path) == pattern:
+                    exc = OSError(errno.EINVAL, "Invalid filename")
+                    exc.winerror = 123
+                    raise exc
+                return real_stat(path, *args, **kwargs)
+
+            with patch.object(inputs.os, "stat", side_effect=windows_stat):
+                self.assertEqual(
+                    inputs.discover([pattern], tmp, config()), [str(source)]
+                )
+
     def test_network_discovery_retries_transient_smb_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "dem.tif"

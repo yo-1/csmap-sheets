@@ -62,6 +62,8 @@ class CSMapSheetsPlugin:
     def open_easy_wizard(self):
         from qgis.PyQt.QtWidgets import QDialog, QMessageBox
         from qgis.core import (
+            Qgis,
+            QgsMessageLog,
             QgsProcessingAlgRunnerTask,
             QgsProcessingFeedback,
         )
@@ -84,18 +86,43 @@ class CSMapSheetsPlugin:
         alg = QgsApplication.processingRegistry().createAlgorithmById(
             "csmapsheets:create"
         )
-        feedback = QgsProcessingFeedback()
+
+        class WizardFeedback(QgsProcessingFeedback):
+            def __init__(self):
+                super().__init__()
+                self.notices = []
+
+            def pushWarning(self, warning):
+                self.notices.append(warning)
+                super().pushWarning(warning)
+
+            def reportError(self, error, fatalError=False):
+                self.notices.append(error)
+                super().reportError(error, fatalError)
+
+        feedback = WizardFeedback()
         context = dataobjects.createContext(feedback)
         task = QgsProcessingAlgRunnerTask(alg, params, context, feedback)
 
         def on_executed(success, result):
+            if feedback.notices:
+                QgsMessageLog.logMessage(
+                    "\n".join(feedback.notices), "CS Map Sheets",
+                    Qgis.MessageLevel.Warning,
+                )
             if success:
                 handleAlgorithmResults(alg, context, feedback, params)
-                self.iface.messageBar().pushSuccess(
-                    "CS Map Sheets",
-                    "かんたん作成が終わりました: "
-                    + str(result.get("OUTPUT", "")),
-                )
+                if feedback.notices:
+                    self.iface.messageBar().pushWarning(
+                        "CS Map Sheets",
+                        "処理は完了しました。警告はメッセージログを確認してください。",
+                    )
+                else:
+                    self.iface.messageBar().pushSuccess(
+                        "CS Map Sheets",
+                        "かんたん作成が終わりました: "
+                        + str(result.get("OUTPUT", "")),
+                    )
             else:
                 self.iface.messageBar().pushWarning(
                     "CS Map Sheets",

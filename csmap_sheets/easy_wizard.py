@@ -174,6 +174,14 @@ class _InputPage(QWizardPage):
         )
         crs_layout.addWidget(axes_box)
         layout.addWidget(self.crs_box)
+        self.las_crs = QLineEdit(self)
+        self.las_crs.setPlaceholderText(
+            "CRSのない点群だけ入力EPSGを指定（例：32654）"
+        )
+        layout.addWidget(self.las_crs)
+        self.input_error = QLabel(self)
+        self.input_error.setWordWrap(True)
+        layout.addWidget(self.input_error)
         layout.addStretch(1)
 
     def _resolution_preset_chosen(self, index):
@@ -222,8 +230,11 @@ class _InputPage(QWizardPage):
         self.output_override.setVisible(not point)
         self.output_resolution_spin.setVisible(not point)
         self.crs_box.setVisible(fmt in ("text", "forest"))
+        self.las_crs.setVisible(point)
+        self.input_error.clear()
 
     def validatePage(self):
+        self.input_error.clear()
         if not self.folder_edit.text().strip():
             QMessageBox.warning(
                 self, "かんたん作成", "DEMが入ったフォルダーを指定してください。"
@@ -249,6 +260,33 @@ class _InputPage(QWizardPage):
                 detected if detected and 0.001 <= detected <= 100 else 0
             )
             self.resolution_manual = False
+        if fmt == "text" and self.resolution_spin.value() < 0.01:
+            self.input_error.setText(
+                "標高テキストの入力格子間隔を0.01〜100mで指定してください。"
+            )
+            return False
+        if fmt == "lidar":
+            from osgeo import osr
+
+            state = self.probe.get("las_crs_state")
+            if state == "missing":
+                epsg = self.las_crs.text().strip()
+                srs = osr.SpatialReference()
+                if (not epsg.isascii() or not epsg.isdecimal()
+                        or len(epsg) > 6 or srs.ImportFromEPSG(int(epsg)) != 0
+                        or not (srs.IsProjected() or srs.IsGeographic())):
+                    self.input_error.setText(
+                        "点群ヘッダーに座標系がありません。"
+                        "有効な入力EPSGコードを指定してください。"
+                    )
+                    return False
+                self.probe["las_input_epsg"] = int(epsg)
+            elif state != "embedded":
+                self.input_error.setText(
+                    "点群の入力座標系が混在、または判定できません。"
+                    "同一座標系の点群に分け、PDALとヘッダーを確認してください。"
+                )
+                return False
         if self.output_resolution() <= 0:
             QMessageBox.warning(
                 self, "かんたん作成",
@@ -370,6 +408,10 @@ class _ConfirmPage(QWizardPage):
         output = wizard.input_page.output_resolution()
         detected = probe.get("resolution")
         if wizard.selected_format() == "lidar":
+            if probe.get("las_input_epsg"):
+                lines.append("入力座標系：EPSG:%d" % probe["las_input_epsg"])
+            else:
+                lines.append("入力座標系：点群ヘッダーを使用")
             lines.append("出力セルサイズ：%gm" % output)
             lines.append(
                 "補間半径：自動（%gm × √2 ＝ %.3fm）"
@@ -452,6 +494,8 @@ class _ConfirmPage(QWizardPage):
     def input_crs_ready(self):
         wizard = self.wizard_ref
         fmt = wizard.selected_format()
+        if fmt == "raster":
+            return bool((self.probe or {}).get("embedded_input_crs"))
         if fmt not in ("text", "forest"):
             return True
         return (
@@ -519,6 +563,8 @@ class EasyWizard(QWizard):
         )
         input_zone = self.input_page.zone_combo.currentData()
         input_epsg = None
+        if fmt == "lidar":
+            input_epsg = (self.confirm_page.probe or {}).get("las_input_epsg")
         if (fmt in ("text", "forest") and input_zone is not None
                 and not embedded):
             input_epsg = epsg_for_zone(
@@ -529,7 +575,10 @@ class EasyWizard(QWizard):
             "purpose": self.selected_purpose(),
             "format": fmt,
             "input_folder": self.input_page.folder_edit.text().strip(),
-            "resolution": resolution or self.input_page.output_resolution(),
+            "resolution": (
+                resolution if fmt == "text"
+                else resolution or self.input_page.output_resolution()
+            ),
             "output_resolution": self.input_page.output_resolution(),
             "tone": self.selected_tone(),
             "output_folder": self.output_page.folder_edit.text().strip(),

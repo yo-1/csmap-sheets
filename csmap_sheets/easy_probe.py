@@ -156,7 +156,8 @@ def _probe_raster_files(files, result):
     elif len(resolutions) > 1:
         listed = "、".join("%gm" % value for value in sorted(resolutions))
         result["warnings"].append(
-            "解像度が混在しています（%s）。先頭の標本で確認しています。" % listed
+            "解像度が混在しています（%s）。出力セルサイズを"
+            "指定してください。" % listed
         )
     if result["elevation_min"] is not None:
         result["elevation_note"] = "先頭%d件の統計（近似）" % min(
@@ -278,6 +279,38 @@ def _las_elevation_range(files, result):
         result["elevation_note"] = "LASヘッダーの全点範囲（樹木・建物を含む）"
 
 
+def _probe_las_crs(files, result):
+    from tempfile import TemporaryDirectory
+    from osgeo import osr
+    from .engine.point_inputs import executable, las_summary_crs, run_process
+
+    result["las_crs_state"] = "unknown"
+    exe = executable({"pdal_path": ""})
+    known = []
+    missing = 0
+    with TemporaryDirectory() as directory:
+        log = Path(directory) / "summary.json"
+        for path in files:
+            data = run_process(
+                exe, ["info", "--summary", str(path)], log, json_output=True
+            )
+            value = las_summary_crs(data["summary"])
+            if not value:
+                missing += 1
+                continue
+            srs = osr.SpatialReference()
+            if srs.SetFromUserInput(value) != 0 or srs.Validate() != 0:
+                return
+            if not known or not known[0].IsSame(srs):
+                known.append(srs)
+    if not known:
+        result["las_crs_state"] = "missing"
+    elif missing or len(known) > 1:
+        result["las_crs_state"] = "mixed"
+    else:
+        result["las_crs_state"] = "embedded"
+
+
 def probe_input(fmt, folder, zone=None, datum="jgd2011"):
     """確認画面に表示する判定結果を返す。
 
@@ -310,6 +343,7 @@ def probe_input(fmt, folder, zone=None, datum="jgd2011"):
             _probe_with_zone_inference(fmt, folder, result)
             _gsi_elevation_sample(files, result)
         elif fmt == "lidar":
+            _probe_las_crs(files, result)
             _probe_with_zone_inference(fmt, folder, result, input_crs_wkt)
             _las_elevation_range(files, result)
             result["warnings"].append(

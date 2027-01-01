@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from csmap_sheets.easy_params import build_parameters, epsg_for_zone
 
@@ -126,6 +127,20 @@ class EasyParamsTests(unittest.TestCase):
         params = build_parameters(selection(format="lidar", zone=4))
         self.assertEqual(params["CRS"], "EPSG:6672")
         self.assertNotIn("INPUT_CRS", params)
+        params = build_parameters(selection(
+            format="lidar", zone=4, input_epsg=32654
+        ))
+        self.assertEqual(params["INPUT_CRS"], "EPSG:32654")
+
+    def test_regular_text_requires_input_grid_even_with_output_cell(self):
+        with self.assertRaises(ValueError):
+            build_parameters(selection(
+                format="text", zone=9, resolution=0, output_resolution=2
+            ))
+        params = build_parameters(selection(
+            format="text", zone=9, resolution=1, output_resolution=2
+        ))
+        self.assertEqual((params["TEXT_CELL"], params["CELL"]), (1, 2))
 
     def test_forest_embedded_and_explicit_input_crs(self):
         params = build_parameters(selection(
@@ -164,6 +179,36 @@ class EasyParamsTests(unittest.TestCase):
 
 
 class EasyProbeTests(unittest.TestCase):
+    def test_las_probe_distinguishes_missing_and_mixed_crs(self):
+        try:
+            from osgeo import osr
+        except ImportError:
+            self.skipTest("GDAL is not installed")
+        from csmap_sheets.easy_probe import _probe_las_crs
+
+        wkt = []
+        for epsg in (32654, 6677):
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(epsg)
+            wkt.append(srs.ExportToWkt())
+        module = "csmap_sheets.engine.point_inputs"
+        for values, expected in (
+            ([wkt[0], wkt[0]], "embedded"),
+            ([wkt[1], wkt[1]], "embedded"),
+            (["", ""], "missing"),
+            ([wkt[0], ""], "mixed"),
+            (wkt, "mixed"),
+        ):
+            with self.subTest(expected=expected):
+                result = {}
+                summaries = [
+                    {"summary": {"srs": {"wkt": value}}} for value in values
+                ]
+                with patch(module + ".executable", return_value="pdal"):
+                    with patch(module + ".run_process", side_effect=summaries):
+                        _probe_las_crs(["a.las", "b.laz"], result)
+                self.assertEqual(result["las_crs_state"], expected)
+
     def test_text_probe_samples_elevation(self):
         try:
             from osgeo import osr  # noqa: F401
@@ -233,6 +278,20 @@ class EasyProbeTests(unittest.TestCase):
             self.assertIsNone(result["resolution"])
             self.assertTrue(result["warnings"])
             self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+            other = Path(tmp) / "projected.tif"
+            ds = gdal.GetDriverByName("GTiff").Create(
+                str(other), 4, 4, 1, gdal.GDT_Float32
+            )
+            srs.ImportFromEPSG(6677)
+            ds.SetProjection(srs.ExportToWkt())
+            ds.SetGeoTransform((0, 1, 0, 0, 0, -1))
+            ds.GetRasterBand(1).Fill(100)
+            ds = None
+            result = probe_input("raster", tmp)
+            self.assertFalse(result["embedded_input_crs"])
+            self.assertIsNone(result["crs_epsg"])
+            self.assertEqual(set(Path(tmp).iterdir()), {path, other})
 
 
 if __name__ == "__main__":

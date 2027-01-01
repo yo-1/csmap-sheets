@@ -181,6 +181,45 @@ def main(screenshot_dir):
         forest = build_parameters(wizard.selection())
         assert forest["CRS"] == "EPSG:6677"
         assert "INPUT_CRS" not in forest
+        for example in ("csv", "lem"):
+            folder = root / example
+            folder.mkdir()
+            if example == "csv":
+                (folder / "dem.csv").write_text(
+                    "X,Y,Z\n0,0,100\n1,0,101\n0,1,102\n1,1,103\n"
+                )
+            else:
+                (folder / "09aa00.csv").write_text(
+                    "東西方向の点数,2\n南北方向の点数,2\n"
+                    "東西方向のデータ間隔,1\n南北方向のデータ間隔,1\n"
+                    "区画左下X座標,0\n区画左下Y座標,0\n"
+                    "区画右上X座標,200\n区画右上Y座標,200\n"
+                    "平面直角座標系番号,9\n",
+                    encoding="cp932",
+                )
+                (folder / "09aa00.lem").write_text(
+                    "          1 1000 1020\n          2 1100 1110\n"
+                )
+            wizard.back()
+            wizard.back()
+            wizard.input_page.folder_edit.setText(str(folder))
+            wizard.input_page.resolution_spin.setValue(0)
+            wizard.input_page.resolution_spin.setValue(1)
+            wizard.input_page.zone_combo.setCurrentIndex(0)
+            wizard.next()
+            wizard.next()
+            wizard.confirm_page.metres_check.setChecked(True)
+            assert not wizard.confirm_page.isComplete(), example
+            wizard.back()
+            wizard.back()
+            wizard.input_page.zone_combo.setCurrentIndex(9)
+            wizard.next()
+            wizard.next()
+            wizard.confirm_page.metres_check.setChecked(True)
+            assert wizard.confirm_page.isComplete(), example
+            params = build_parameters(wizard.selection())
+            assert params["INPUT_CRS"] == "EPSG:6677"
+            assert params["CRS"] == "EPSG:6677"
         wizard.close()
 
     plugin.unload()

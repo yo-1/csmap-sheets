@@ -81,7 +81,10 @@ class EmptySheetMaskTests(unittest.TestCase):
         self.assertIn(dict(sheet_code="09JD9999",
                            reason="no_valid_relief_pixels_after_mask"),
                       s["skipped"])
-        self.assertTrue(any("09JD9999" in w for w in self.feedback.warnings))
+        self.assertEqual(s["skipped_empty"], len(self.feedback.warnings))
+        for entry, warning in zip(s["skipped"], self.feedback.warnings):
+            self.assertIn(entry["sheet_code"], warning)
+            self.assertIn(entry["reason"], warning)
         written = list((self.out / "sheets").glob("*.tif"))
         self.assertEqual(len(written), s["written"])
         index = ogr.Open(str(self.out / "sheet_index.gpkg"))

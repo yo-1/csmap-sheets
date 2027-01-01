@@ -139,6 +139,15 @@ def stage_unicode_source(path, work, number, feedback=None):
     return str(destination), destination, method
 
 
+def las_summary_crs(summary):
+    srs = summary.get("srs", {})
+    if isinstance(srs, str):
+        return srs
+    return (
+        srs.get("compoundwkt") or srs.get("wkt") or srs.get("horizontal") or ""
+    )
+
+
 def inspect_sources(c, work, exe, osr, feedback):
     target = crs_of(c["target_crs"], osr)
     records = []
@@ -190,17 +199,7 @@ def inspect_sources(c, work, exe, osr, feedback):
                     "PDAL summary has no readable bounds: " + path
                 )
             bounds = tuple(b[k] for k in ("minx", "miny", "maxx", "maxy"))
-            sr = summary.get("srs", {})
-            value = (
-                sr
-                if isinstance(sr, str)
-                else (
-                    sr.get("compoundwkt")
-                    or sr.get("wkt")
-                    or sr.get("horizontal")
-                    or ""
-                )
-            )
+            value = las_summary_crs(summary)
             source = crs_of(c["input_crs"] or value, osr)
             record = dict(
                 path=path,
