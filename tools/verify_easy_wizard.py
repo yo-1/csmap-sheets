@@ -98,7 +98,6 @@ def main(screenshot_dir):
         wizard.next()
         QApplication.processEvents()
         wizard.input_page.folder_edit.setText(str(dem_folder))
-        wizard.input_page.resolution_spin.setValue(1.0)
         assert wizard.grab().save(str(screenshot_dir / "02-input.png"))
         wizard.next()
         QApplication.processEvents()
@@ -114,6 +113,10 @@ def main(screenshot_dir):
         assert not wizard.confirm_page.isComplete()  # メートル確認前
         wizard.confirm_page.metres_check.setChecked(True)
         assert wizard.confirm_page.isComplete()
+        assert wizard.input_page.output_resolution() == 1.0
+        wizard.input_page.resolution_spin.setValue(3.0)
+        assert not wizard.confirm_page.isComplete()
+        wizard.input_page.resolution_spin.setValue(1.0)
         assert wizard.grab().save(str(screenshot_dir / "04-confirm.png"))
 
         selection = wizard.selection()

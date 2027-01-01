@@ -31,6 +31,7 @@ from .easy_params import (
     FORMATS, PURPOSES, RESOLUTION_PRESETS, TONES, zone_label,
 )
 from .easy_probe import probe_input
+from .engine.map_sheets import dimensions
 
 
 def _radio_group(title, rows, default_key):
@@ -112,11 +113,12 @@ class _InputPage(QWizardPage):
         self.resolution_combo = QComboBox(self)
         for value in RESOLUTION_PRESETS:
             self.resolution_combo.addItem("%gm" % value, value)
-        self.resolution_combo.setCurrentIndex(0)  # 0.5m
+        self.resolution_combo.setCurrentIndex(-1)
         self.resolution_spin = QDoubleSpinBox(self)
-        self.resolution_spin.setRange(0.01, 100.0)
+        self.resolution_spin.setRange(0, 100.0)
         self.resolution_spin.setDecimals(3)
-        self.resolution_spin.setValue(0.5)
+        self.resolution_spin.setSpecialValueText("未指定")
+        self.resolution_manual = False
         self.resolution_spin.setSuffix(" m")
         self.resolution_combo.currentIndexChanged.connect(
             self._resolution_preset_chosen
@@ -136,8 +138,9 @@ class _InputPage(QWizardPage):
         self.output_override = QCheckBox("出力セルサイズを変更する", self)
         layout.addWidget(self.output_override)
         self.output_resolution_spin = QDoubleSpinBox(self)
-        self.output_resolution_spin.setRange(0.01, 100.0)
+        self.output_resolution_spin.setRange(0, 100.0)
         self.output_resolution_spin.setDecimals(3)
+        self.output_resolution_spin.setSpecialValueText("未指定")
         self.output_resolution_spin.setSuffix(" m")
         self.output_resolution_spin.setValue(self.resolution_spin.value())
         self.output_resolution_spin.setEnabled(False)
@@ -150,9 +153,9 @@ class _InputPage(QWizardPage):
         crs_layout = QVBoxLayout(self.crs_box)
         zone_row = QHBoxLayout()
         self.zone_combo = QComboBox(self.crs_box)
+        self.zone_combo.addItem("自動判定／未指定", None)
         for zone in range(1, 20):
             self.zone_combo.addItem(zone_label(zone), zone)
-        self.zone_combo.setCurrentIndex(8)  # 第IX系を初期表示にするだけ
         self.datum_combo = QComboBox(self.crs_box)
         self.datum_combo.addItem("JGD2011", "jgd2011")
         self.datum_combo.addItem("JGD2000", "jgd2000")
@@ -179,6 +182,7 @@ class _InputPage(QWizardPage):
             )
 
     def _resolution_value_changed(self, value):
+        self.resolution_manual = value > 0
         if hasattr(self, "output_override"):
             if not self.output_override.isChecked():
                 self.output_resolution_spin.setValue(value)
@@ -203,6 +207,7 @@ class _InputPage(QWizardPage):
         fmt = self.wizard_ref.selected_format()
         if self._last_format != fmt:
             self.output_override.setChecked(False)
+            self.resolution_spin.setValue(0)
             self._last_format = fmt
         point = fmt == "lidar"
         self.resolution_label.setText(
@@ -221,6 +226,25 @@ class _InputPage(QWizardPage):
         if not self.folder_edit.text().strip():
             QMessageBox.warning(
                 self, "かんたん作成", "DEMが入ったフォルダーを指定してください。"
+            )
+            return False
+        fmt = self.wizard_ref.selected_format()
+        self.probe = probe_input(
+            fmt, self.folder_edit.text().strip(),
+            zone=(self.zone_combo.currentData()
+                  if fmt in ("text", "forest") else None),
+            datum=self.datum_combo.currentData(),
+        )
+        if fmt != "lidar" and not self.resolution_manual:
+            detected = self.probe.get("resolution")
+            self.resolution_spin.setValue(
+                detected if detected and 0.001 <= detected <= 100 else 0
+            )
+            self.resolution_manual = False
+        if self.output_resolution() <= 0:
+            QMessageBox.warning(
+                self, "かんたん作成",
+                "出力セルサイズを確認できません。メートルで指定してください。",
             )
             return False
         return True
@@ -295,17 +319,7 @@ class _ConfirmPage(QWizardPage):
 
     def initializePage(self):
         wizard = self.wizard_ref
-        zone = None
-        datum = "jgd2011"
-        if wizard.selected_format() in ("text", "forest"):
-            zone = wizard.input_page.zone_combo.currentData()
-            datum = wizard.input_page.datum_combo.currentData()
-        self.probe = probe_input(
-            wizard.selected_format(),
-            wizard.input_page.folder_edit.text().strip(),
-            zone=zone,
-            datum=datum,
-        )
+        self.probe = wizard.input_page.probe
         self.summary.setText(self._summary_text())
         self.completeChanged.emit()
 
@@ -382,16 +396,34 @@ class _ConfirmPage(QWizardPage):
         )
         for warning in probe.get("warnings", []):
             lines.append("注意：%s" % warning)
+        if self._invalid_sheet_cell():
+            lines.append(
+                "5000図郭の幅と高さを割り切れる出力セルサイズを"
+                "指定してください。画素数の上限は1億です。"
+            )
         return "\n".join(lines)
 
+    def _invalid_sheet_cell(self):
+        cell = self.wizard_ref.input_page.output_resolution()
+        if cell <= 0:
+            return True
+        cols, rows = (size / cell for size in dimensions(5000))
+        return (
+            abs(cols - round(cols)) > 1e-6
+            or abs(rows - round(rows)) > 1e-6
+            or round(cols) * round(rows) > 100000000
+        )
+
     def isComplete(self):
-        if not self.metres_check.isChecked():
+        if not self.metres_check.isChecked() or self._invalid_sheet_cell():
             return False
         if self.probe and self.probe.get("file_count", 0) == 0:
             return False
         # 座標系が判定できず、手でも選んでいない場合は進ませない。
         # テキスト・森林成果は入力画面で系を選んでいるので判定済み扱い。
-        if self.wizard_ref.selected_format() in ("text", "forest"):
+        wizard = self.wizard_ref
+        if (wizard.selected_format() in ("text", "forest")
+                and wizard.input_page.zone_combo.currentData() is not None):
             return True
         if self.zone_combo.currentData() is not None:
             return True

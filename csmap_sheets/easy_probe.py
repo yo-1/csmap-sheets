@@ -95,9 +95,17 @@ def _probe_raster_files(files, result):
         if ds is None or ds.RasterCount < 1:
             result["warnings"].append("開けないファイルがあります: %s" % path.name)
             continue
-        gt = ds.GetGeoTransform()
-        if gt and gt[1] > 0:
-            resolutions.add(round(gt[1], 6))
+        gt = ds.GetGeoTransform(can_return_null=True)
+        srs = ds.GetSpatialRef()
+        if gt and srs and srs.IsProjected():
+            factor = srs.GetLinearUnits()
+            resolutions.update(
+                round(size * factor, 6)
+                for size in (math.hypot(gt[1], gt[4]),
+                             math.hypot(gt[2], gt[5]))
+            )
+        else:
+            resolutions.add(None)
         if result["crs_epsg"] is None and ds.GetProjection():
             wkt, reason = infer_target_crs_from_raster(str(path), gdal)
             if wkt:
@@ -109,7 +117,7 @@ def _probe_raster_files(files, result):
                 result["crs_reason"] = reason
         band = ds.GetRasterBand(1)
         try:
-            stats = band.ComputeStatistics(True)
+            stats = band.ComputeRasterMinMax(True)
         except RuntimeError:
             stats = None
         if stats:
@@ -122,14 +130,18 @@ def _probe_raster_files(files, result):
                         or hi > result["elevation_max"]):
                     result["elevation_max"] = hi
         ds = None
-    if len(resolutions) == 1:
+    if None in resolutions:
+        result["warnings"].append(
+            "メートル単位の入力解像度を確認できません。"
+            "出力セルサイズをメートルで指定してください。"
+        )
+    elif len(resolutions) == 1:
         result["resolution"] = next(iter(resolutions))
     elif len(resolutions) > 1:
         listed = "、".join("%gm" % value for value in sorted(resolutions))
         result["warnings"].append(
             "解像度が混在しています（%s）。先頭の標本で確認しています。" % listed
         )
-        result["resolution"] = sorted(resolutions)[0]
     if result["elevation_min"] is not None:
         result["elevation_note"] = "先頭%d件の統計（近似）" % min(
             len(files), STATS_FILE_LIMIT

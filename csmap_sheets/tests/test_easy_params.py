@@ -198,13 +198,24 @@ class EasyProbeTests(unittest.TestCase):
                     [[100, 200, 300, 400]] * 4, dtype="float32"
                 )
             )
-            ds = None
+            band = ds = None
             result = probe_input("raster", tmp)
             self.assertEqual(result["file_count"], 1)
             self.assertEqual(result["crs_epsg"], 6677)
             self.assertEqual(result["resolution"], 0.5)
             self.assertEqual(result["elevation_min"], 100.0)
             self.assertEqual(result["elevation_max"], 400.0)
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
+
+            ds = gdal.Open(str(path), gdal.GA_Update)
+            srs.ImportFromEPSG(4326)
+            ds.SetProjection(srs.ExportToWkt())
+            ds.SetGeoTransform((139, 0.0001, 0, 36, 0, -0.0001))
+            ds = None
+            result = probe_input("raster", tmp)
+            self.assertIsNone(result["resolution"])
+            self.assertTrue(result["warnings"])
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
 
 
 if __name__ == "__main__":
