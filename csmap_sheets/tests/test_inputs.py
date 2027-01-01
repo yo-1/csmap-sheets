@@ -222,7 +222,7 @@ class InputTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), before)
             self.assertTrue(points._is_read_only_file(source))
 
-    def test_read_only_unicode_lidar_copy_failure_does_not_change_original(self):
+    def test_read_only_unicode_copy_failure_preserves_original(self):
         with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
             root = Path(tmp)
             source = root / "読み取り専用点群.laz"
