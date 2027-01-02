@@ -146,9 +146,10 @@ def stage_unicode_source(path, work, number, feedback=None):
     """Return an ASCII-only PDAL path for a Unicode-named LAS/LAZ source.
 
     Some Windows PDAL builds still pass reader filenames through the active
-    multibyte code page. Keep the original path for provenance. Writable
-    inputs may use a hard link; read-only inputs must be copied so cleanup
-    cannot change attributes on the original file (hard links share metadata).
+    multibyte code page. Keep the original path for provenance. Windows
+    uses a separate copy: links can share metadata with the original.
+    On other platforms writable inputs may use a hard link; read-only
+    inputs always use a separate copy.
     """
     source = Path(path).resolve()
     if str(source).isascii():
@@ -172,6 +173,14 @@ def stage_unicode_source(path, work, number, feedback=None):
         )
         _copy_staged_source(source, destination)
         method = "copy_read_only"
+    elif os.name == "nt":
+        say(
+            feedback,
+            "Copying Unicode point input to preserve the original "
+            "Windows file metadata: " + str(source),
+        )
+        _copy_staged_source(source, destination)
+        method = "copy"
     else:
         try:
             os.link(source, destination)

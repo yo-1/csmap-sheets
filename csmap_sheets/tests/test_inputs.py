@@ -204,6 +204,36 @@ class PointStagingCleanupTests(unittest.TestCase):
         self.assert_clean()
 
 
+class WindowsPointStagingCleanupTests(PointStagingCleanupTests):
+    """Exercise the Windows copy decision on every staging exit path."""
+
+    def setUp(self):
+        super().setUp()
+        windows_os = patch.object(points, "os", wraps=os)
+        self.windows_os = windows_os.start()
+        self.windows_os.name = "nt"
+        self.addCleanup(windows_os.stop)
+
+    def assert_clean(self):
+        self.windows_os.link.assert_not_called()
+        super().assert_clean()
+
+    def test_second_writable_copy_failure_removes_all_staged_inputs(self):
+        real_copy = points.shutil.copy2
+
+        def partial_copy(source, destination):
+            if source == self.sources[1].resolve():
+                destination.write_bytes(b"partial")
+                raise OSError("second copy failed")
+            return real_copy(source, destination)
+
+        with patch.object(points.shutil, "copy2", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "second copy failed"):
+                self.process()
+        self.assertEqual(self.info_count, 1)
+        self.assert_clean()
+
+
 class InputTests(unittest.TestCase):
     def test_windows_invalid_name_for_wildcard_still_expands(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -332,8 +362,44 @@ class InputTests(unittest.TestCase):
             )
             self.assertTrue(staged.isascii())
             self.assertEqual(Path(staged).read_bytes(), b"test")
-            self.assertIn(method, ("hardlink", "copy"))
+            if os.name == "nt":
+                self.assertEqual(method, "copy")
+                self.assertFalse(os.path.samefile(source, staged_path))
+            else:
+                self.assertIn(method, ("hardlink", "copy"))
             staged_path.unlink()
+
+    def test_windows_unicode_writable_source_uses_independent_copy(self):
+        # Simulate the Windows staging decision without changing pathlib's
+        # platform or relying on NTFS behaviour in Linux CI.
+        with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
+            root = Path(tmp)
+            for size in (14, 2000, 1024 * 1024):
+                with self.subTest(size=size):
+                    source = root / f"点群{size}.laz"
+                    source.write_bytes(b"x" * size)
+                    os.utime(source, ns=(1600000000000000000,) * 2)
+                    before = source.stat()
+                    with patch.object(
+                        points, "os", wraps=os
+                    ) as windows_os:
+                        windows_os.name = "nt"
+                        read_path, stage_path, method = (
+                            points.stage_unicode_source(
+                                source, root / f"work_{size}", 0
+                            )
+                        )
+                        windows_os.link.assert_not_called()
+                    self.assertEqual(method, "copy")
+                    self.assertTrue(read_path.isascii())
+                    self.assertFalse(os.path.samefile(source, stage_path))
+                    self.assertEqual(stage_path.read_bytes(), b"x" * size)
+                    stage_path.unlink()
+                    after = source.stat()
+                    self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+                    self.assertEqual(after.st_mode, before.st_mode)
+                    self.assertEqual(after.st_nlink, before.st_nlink)
+                    self.assertEqual(source.read_bytes(), b"x" * size)
 
     def test_read_only_unicode_lidar_copy_preserves_original(self):
         with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:

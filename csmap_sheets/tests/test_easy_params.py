@@ -296,20 +296,37 @@ class EasyProbeTests(unittest.TestCase):
                                     )
                 self.assertEqual(list(primary.iterdir()), [])
                 self.assertEqual(list(ascii_temp.iterdir()), [])
-            # Force hardlink failure, then a PDAL failure during the copy
-            # fallback. The source and both temporary roots must survive.
+            # Exercise the Windows copy path even on Linux CI. A PDAL
+            # failure must remove the copy without changing the original.
+            os.utime(paths[1], ns=(1600000000000000000,) * 2)
+            before = paths[1].stat()
+
+            def failed_pdal(_exe, args, _log, **_kwargs):
+                read_path = Path(args[-1])
+                self.assertTrue(str(read_path).isascii())
+                self.assertFalse(os.path.samefile(paths[1], read_path))
+                self.assertEqual(read_path.read_bytes(), b"test points")
+                raise RuntimeError("PDAL error")
+
             env = {"TEMP": str(unicode_temp), "TMP": str(ascii_temp)}
             with patch.dict(os.environ, env, clear=True):
                 with patch("tempfile.tempdir", str(unicode_temp)):
                     with patch(module + ".executable", return_value="pdal"):
-                        with patch(module + ".os.link", side_effect=OSError):
+                        with patch(module + ".os", wraps=os) as windows_os:
+                            windows_os.name = "nt"
                             with patch(module + ".run_process",
-                                       side_effect=RuntimeError("PDAL error")):
+                                       side_effect=failed_pdal) as run:
                                 result = {}
                                 _probe_las_crs([paths[1]], result)
                                 self.assertEqual(
                                     result["las_crs_state"], "read_error"
                                 )
+                                run.assert_called_once()
+                            windows_os.link.assert_not_called()
+            after = paths[1].stat()
+            self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(after.st_mode, before.st_mode)
+            self.assertEqual(after.st_nlink, before.st_nlink)
             self.assertEqual(list(ascii_temp.iterdir()), [])
             self.assertEqual(list(unicode_temp.iterdir()), [])
             for path in paths:
