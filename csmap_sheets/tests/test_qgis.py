@@ -72,6 +72,68 @@ class QgisTests(unittest.TestCase):
         self.assertTrue(page.isComplete())
         wizard.close()
 
+    def test_easy_completion_distinguishes_cancel_from_failure(self):
+        from unittest.mock import Mock
+        from csmap_sheets.plugin import CSMapSheetsPlugin
+
+        iface = Mock()
+        plugin = CSMapSheetsPlugin(iface)
+        bar = iface.messageBar.return_value
+        for success, cancelled, notices, method, phrase in (
+            (False, True, [], "pushInfo", "中止"),
+            (False, False, [], "pushWarning", "失敗"),
+            (True, False, [], "pushSuccess", "終わりました"),
+            (True, False, ["warning"], "pushWarning", "完了"),
+        ):
+            with self.subTest(success=success, cancelled=cancelled,
+                              notices=notices):
+                bar.reset_mock()
+                feedback = QgsProcessingFeedback()
+                if cancelled:
+                    feedback.cancel()
+                feedback.notices = notices
+                plugin._report_easy_outcome(
+                    success, {"OUTPUT": "test"}, feedback
+                )
+                self.assertEqual(len(bar.method_calls), 1)
+                self.assertEqual(bar.method_calls[0][0], method)
+                self.assertIn(phrase, bar.method_calls[0][1][1])
+
+    def test_las_probe_wait_cursor_and_capacity_guidance(self):
+        from unittest.mock import patch
+        from qgis.PyQt.QtCore import Qt
+        from qgis.PyQt.QtWidgets import QApplication
+        from csmap_sheets.easy_wizard import EasyWizard
+
+        wizard = EasyWizard()
+        self.addCleanup(wizard.close)
+        wizard.purpose_page.format_buttons["lidar"].setChecked(True)
+        page = wizard.input_page
+        page.initializePage()
+        page.folder_edit.setText("test")
+        page.resolution_spin.setValue(1.0)
+        self.assertIn("空き容量", page.las_probe_note.text())
+        previous = QApplication.overrideCursor()
+        previous_shape = previous.shape() if previous else None
+
+        def probe(*args, **kwargs):
+            self.assertEqual(QApplication.overrideCursor().shape(),
+                             Qt.CursorShape.WaitCursor)
+            return {"file_count": 1, "las_crs_state": "read_error",
+                    "las_crs_error": "no_space"}
+
+        module = "csmap_sheets.easy_wizard.probe_input"
+        with patch(module, side_effect=probe):
+            self.assertFalse(page.validatePage())
+        self.assertIn("空き容量が不足", page.input_error.text())
+        after = QApplication.overrideCursor()
+        self.assertEqual(after.shape() if after else None, previous_shape)
+        with patch(module, side_effect=RuntimeError("probe failed")):
+            with self.assertRaisesRegex(RuntimeError, "probe failed"):
+                page.validatePage()
+        after = QApplication.overrideCursor()
+        self.assertEqual(after.shape() if after else None, previous_shape)
+
     def test_profile_widget_confirms_normalized_path_and_cancellation(self):
         import tempfile
         from pathlib import Path

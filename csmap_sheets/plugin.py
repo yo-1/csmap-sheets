@@ -112,27 +112,38 @@ class CSMapSheetsPlugin:
                 )
             if success:
                 handleAlgorithmResults(alg, context, feedback, params)
-                if feedback.notices:
-                    self.iface.messageBar().pushWarning(
-                        "CS Map Sheets",
-                        "処理は完了しました。警告はメッセージログを確認してください。",
-                    )
-                else:
-                    self.iface.messageBar().pushSuccess(
-                        "CS Map Sheets",
-                        "かんたん作成が終わりました: "
-                        + str(result.get("OUTPUT", "")),
-                    )
-            else:
-                self.iface.messageBar().pushWarning(
-                    "CS Map Sheets",
-                    "かんたん作成に失敗しました。ログを確認してください。",
-                )
+            self._report_easy_outcome(success, result, feedback)
 
         task.executed.connect(on_executed)
         # タスク完了まで参照を保持する。
         self.easy_task = task
         QgsApplication.taskManager().addTask(task)
+
+    def _report_easy_outcome(self, success, result, feedback):
+        """Report the result without treating user cancellation as failure."""
+        bar = self.iface.messageBar()
+        if success:
+            if feedback.notices:
+                bar.pushWarning(
+                    "CS Map Sheets",
+                    "処理は完了しました。警告はメッセージログを確認してください。",
+                )
+            else:
+                bar.pushSuccess(
+                    "CS Map Sheets",
+                    "かんたん作成が終わりました: "
+                    + str(result.get("OUTPUT", "")),
+                )
+        elif feedback.isCanceled():
+            bar.pushInfo(
+                "CS Map Sheets",
+                "かんたん作成を中止しました。部分成果は未完了です。",
+            )
+        else:
+            bar.pushWarning(
+                "CS Map Sheets",
+                "かんたん作成に失敗しました。ログを確認してください。",
+            )
 
     def open_dialog(self):
         import processing
