@@ -4,11 +4,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import numpy as np
 from csmap_sheets.engine import (
     input_sources as inputs,
@@ -65,7 +66,194 @@ def xml(
 </coverage></DEM></Dataset>'''.encode("utf-8")
 
 
+class PointStagingCleanupTests(unittest.TestCase):
+    """Exercise the actual inspection and block lifecycle with mocked PDAL."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="csmap_ascii_")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.stage = self.work / "pdal_ascii_inputs"
+        self.sources = []
+        self.before = []
+        self.info_count = 0
+        self.feedback = Mock()
+        self.feedback.isCanceled.return_value = False
+        self.gdal = Mock()
+
+        for name, readonly in (("点群1.las", True), ("点群2.laz", False)):
+            source = self.root / name
+            source.write_bytes(name.encode("utf-8"))
+            if readonly:
+                source.chmod(stat.S_IREAD)
+            self.sources.append(source)
+            info = source.stat()
+            self.before.append(
+                (source.read_bytes(), info.st_mode, info.st_mtime_ns,
+                 info.st_nlink)
+            )
+
+        self.c = config(
+            input_type="lidar", input_crs="EPSG:6677",
+            inputs=[str(p) for p in self.sources],
+        )
+        crs = Mock()
+        crs.ExportToWkt.return_value = "EPSG:6677"
+        for name, kwargs in (
+            ("executable", {"return_value": "pdal"}),
+            ("crs_of", {"return_value": crs}),
+            ("transform_bounds", {"side_effect": lambda b, *args: b}),
+            ("run_process", {"side_effect": self.run_pdal}),
+        ):
+            mocked = patch.object(points, name, **kwargs)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+
+    def run_pdal(self, exe, args, log, feedback, json_output=False):
+        if args[0] == "--version":
+            log.write_text("PDAL 2.10.0")
+            return None
+        if args[0] == "info":
+            self.info_count += 1
+            self.assertTrue(Path(args[-1]).is_file())
+            self.assertTrue(args[-1].isascii())
+            if self.info_count == getattr(self, "cancel_at", None):
+                feedback.isCanceled.return_value = True
+                points.cancelled(feedback)
+            if self.info_count == getattr(self, "fail_at", None):
+                raise RuntimeError("PDAL failed: corrupt LAS")
+            return {"summary": {
+                "bounds": {"minx": 1, "miny": 1, "maxx": 2, "maxy": 2},
+                "num_points": 2, "srs": "EPSG:6677",
+            }}
+        if getattr(self, "fail_block", False):
+            raise RuntimeError("PDAL failed: block")
+        pipe = json.loads(Path(args[1]).read_text(encoding="utf-8"))
+        writer = pipe["pipeline"][-1]
+        Path(writer["filename"]).touch()
+        ds = self.gdal.Open.return_value
+        ds.RasterCount = 1
+        size = writer["width"]
+        ds.RasterXSize = ds.RasterYSize = size
+        ds.GetGeoTransform.return_value = (
+            writer["origin_x"], 1, 0, writer["origin_y"] + size, 0, -1,
+        )
+        ds.GetRasterBand.return_value.ReadAsArray.return_value = np.full(
+            (self.c["point_tile_size"], self.c["point_tile_size"]),
+            inputs.NODATA,
+        )
+        return None
+
+    def process(self):
+        return points.points_to_rasters(
+            self.c, self.work, self.gdal, None, self.feedback
+        )
+
+    def assert_clean(self):
+        self.assertFalse(self.stage.exists(), "temporary LAS stage remains")
+        for source, before in zip(self.sources, self.before):
+            info = source.stat()
+            self.assertEqual(
+                (source.read_bytes(), info.st_mode, info.st_mtime_ns,
+                 info.st_nlink),
+                before,
+            )
+
+    def test_cancel_during_first_info_removes_copy(self):
+        self.cancel_at = 1
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            self.process()
+        self.assert_clean()
+
+    def test_second_info_error_removes_all_staged_inputs(self):
+        self.fail_at = 2
+        with self.assertRaisesRegex(RuntimeError, "corrupt LAS"):
+            self.process()
+        self.assert_clean()
+
+    def test_grid_validation_error_removes_all_staged_inputs(self):
+        self.c["max_pixels"] = 1
+        with self.assertRaisesRegex(ValueError, "mosaic exceeds"):
+            self.process()
+        self.assert_clean()
+
+    def test_block_error_removes_all_staged_inputs(self):
+        self.fail_block = True
+        with self.assertRaisesRegex(RuntimeError, "failed: block"):
+            self.process()
+        self.assert_clean()
+
+    def test_success_removes_all_staged_inputs(self):
+        outputs, detail = self.process()
+        self.assertEqual(outputs, [])
+        self.assertEqual(detail["empty_blocks"], 1)
+        self.assertEqual(len(detail["sources"]), 2)
+        self.assert_clean()
+
+    def test_partial_copy_failure_removes_temporary_file(self):
+        def partial_copy(source, destination):
+            destination.write_bytes(b"partial")
+            destination.chmod(stat.S_IREAD)
+            raise OSError("copy failed after writing")
+
+        with patch.object(points.shutil, "copy2", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "copy failed"):
+                self.process()
+        self.assert_clean()
+
+
+class WindowsPointStagingCleanupTests(PointStagingCleanupTests):
+    """Exercise the Windows copy decision on every staging exit path."""
+
+    def setUp(self):
+        super().setUp()
+        windows_os = patch.object(points, "os", wraps=os)
+        self.windows_os = windows_os.start()
+        self.windows_os.name = "nt"
+        self.addCleanup(windows_os.stop)
+
+    def assert_clean(self):
+        self.windows_os.link.assert_not_called()
+        super().assert_clean()
+
+    def test_second_writable_copy_failure_removes_all_staged_inputs(self):
+        real_copy = points.shutil.copy2
+
+        def partial_copy(source, destination):
+            if source == self.sources[1].resolve():
+                destination.write_bytes(b"partial")
+                raise OSError("second copy failed")
+            return real_copy(source, destination)
+
+        with patch.object(points.shutil, "copy2", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "second copy failed"):
+                self.process()
+        self.assertEqual(self.info_count, 1)
+        self.assert_clean()
+
+
 class InputTests(unittest.TestCase):
+    def test_windows_invalid_name_for_wildcard_still_expands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dem_01.tif"
+            source.touch()
+            pattern = str(source.with_name("dem_*.tif"))
+            real_stat = inputs.os.stat
+
+            def windows_stat(path, *args, **kwargs):
+                if os.fspath(path) == pattern:
+                    exc = OSError(errno.EINVAL, "Invalid filename")
+                    exc.winerror = 123
+                    raise exc
+                return real_stat(path, *args, **kwargs)
+
+            with patch.object(inputs.os, "stat", side_effect=windows_stat):
+                self.assertEqual(
+                    inputs.discover([pattern], tmp, config()), [str(source)]
+                )
+
     def test_network_discovery_retries_transient_smb_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "dem.tif"
@@ -174,8 +362,90 @@ class InputTests(unittest.TestCase):
             )
             self.assertTrue(staged.isascii())
             self.assertEqual(Path(staged).read_bytes(), b"test")
-            self.assertIn(method, ("hardlink", "copy"))
+            if os.name == "nt":
+                self.assertEqual(method, "copy")
+                self.assertFalse(os.path.samefile(source, staged_path))
+            else:
+                self.assertIn(method, ("hardlink", "copy"))
             staged_path.unlink()
+
+    def test_windows_unicode_writable_source_uses_independent_copy(self):
+        # Simulate the Windows staging decision without changing pathlib's
+        # platform or relying on NTFS behaviour in Linux CI.
+        with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
+            root = Path(tmp)
+            for size in (14, 2000, 1024 * 1024):
+                with self.subTest(size=size):
+                    source = root / f"点群{size}.laz"
+                    source.write_bytes(b"x" * size)
+                    os.utime(source, ns=(1600000000000000000,) * 2)
+                    before = source.stat()
+                    with patch.object(
+                        points, "os", wraps=os
+                    ) as windows_os:
+                        windows_os.name = "nt"
+                        read_path, stage_path, method = (
+                            points.stage_unicode_source(
+                                source, root / f"work_{size}", 0
+                            )
+                        )
+                        windows_os.link.assert_not_called()
+                    self.assertEqual(method, "copy")
+                    self.assertTrue(read_path.isascii())
+                    self.assertFalse(os.path.samefile(source, stage_path))
+                    self.assertEqual(stage_path.read_bytes(), b"x" * size)
+                    stage_path.unlink()
+                    after = source.stat()
+                    self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+                    self.assertEqual(after.st_mode, before.st_mode)
+                    self.assertEqual(after.st_nlink, before.st_nlink)
+                    self.assertEqual(source.read_bytes(), b"x" * size)
+
+    def test_read_only_unicode_lidar_copy_preserves_original(self):
+        with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
+            root = Path(tmp)
+            source = root / "読み取り専用点群.laz"
+            source.write_bytes(b"read-only point cloud")
+            original_mode = source.stat().st_mode
+            source.chmod(original_mode & ~stat.S_IWUSR)
+            before = source.read_bytes()
+
+            staged, staged_path, method = points.stage_unicode_source(
+                source, root / "work", 0
+            )
+            self.assertTrue(staged.isascii())
+            self.assertEqual(method, "copy_read_only")
+            self.assertEqual(Path(staged).read_bytes(), before)
+            self.assertIsNotNone(staged_path)
+            self.assertFalse(points._is_read_only_file(staged_path))
+            self.assertTrue(
+                points._is_read_only_file(source),
+                "staging must not clear the original read-only attribute",
+            )
+            staged_path.unlink()
+            self.assertEqual(source.read_bytes(), before)
+            self.assertTrue(points._is_read_only_file(source))
+
+    def test_read_only_unicode_copy_failure_preserves_original(self):
+        with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
+            root = Path(tmp)
+            source = root / "読み取り専用点群.laz"
+            source.write_bytes(b"read-only point cloud")
+            source.chmod(source.stat().st_mode & ~stat.S_IWUSR)
+            before = source.read_bytes()
+            original_mode = source.stat().st_mode
+
+            with patch.object(
+                points.shutil,
+                "copy2",
+                side_effect=OSError("copy failed"),
+            ):
+                with self.assertRaisesRegex(OSError, "copy failed"):
+                    points.stage_unicode_source(source, root / "work", 0)
+
+            self.assertEqual(source.read_bytes(), before)
+            self.assertEqual(source.stat().st_mode, original_mode)
+            self.assertTrue(points._is_read_only_file(source))
 
     def test_ascii_lidar_path_is_not_replaced(self):
         with tempfile.TemporaryDirectory(prefix="csmap_ascii_") as tmp:
@@ -620,9 +890,14 @@ class InputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "grid.csv"
             p.write_text("X,Y,Z\n10,20,100\n11,20,101\n10,21,110\n")
+            captured = []
+
+            def write(_path, array, gt, _crs, _gdal):
+                captured.append((np.array(array, copy=True), gt))
+
             with (
                 patch.object(inputs, "crs_of", return_value=SRS()),
-                patch.object(inputs, "raster_write") as write,
+                patch.object(inputs, "raster_write", new=write),
             ):
                 inputs.text_grid(
                     p,
@@ -631,8 +906,8 @@ class InputTests(unittest.TestCase):
                     None,
                     None,
                 )
-                a = write.call_args.args[1]
-                gt = write.call_args.args[2]
+                a, gt = captured[0]
+                self.assertFalse((Path(tmp) / "grid.tif.grid.bin").exists())
                 np.testing.assert_array_equal(
                     a, [[110, inputs.NODATA], [100, 101]]
                 )
@@ -662,6 +937,55 @@ class InputTests(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 inputs.validate_input(config(**extra))
+
+    def test_point_radius_modes_and_writer_halo(self):
+        import math
+        for input_type, text_mode, reader in (
+            ("lidar", "grid", "readers.las"),
+            ("text", "points", "readers.text"),
+        ):
+            for cell in (0.5, 1.0, 2.0, 5.0, 10.0):
+                c = config(input_type=input_type, text_mode=text_mode,
+                           cell_size=cell, point_radius_mode="auto",
+                           point_radius=7.0)
+                record = inputs.point_radius_record(c)
+                self.assertTrue(record["applied"])
+                self.assertAlmostEqual(
+                    record["effective_radius_m"], cell * math.sqrt(2))
+                self.assertEqual(c["point_radius"], 7.0)
+                records = [dict(read_path="test.laz", reader=reader,
+                                crs="EPSG:6677")]
+                pipeline, halo = points.build_pipeline(
+                    records, (0, 0, 64*cell, 64*cell), c, "out.tif")
+                writer = pipeline["pipeline"][-1]
+                self.assertAlmostEqual(
+                    writer["radius"], record["effective_radius_m"])
+                self.assertEqual(writer["window_size"], 0)
+                self.assertEqual(halo, points.point_halo(c))
+                self.assertEqual(halo, 4)
+                self.assertAlmostEqual(writer["origin_x"], -halo * cell)
+                c["point_radius_mode"] = "manual"
+                self.assertEqual(
+                    inputs.point_radius_record(c)["effective_radius_m"], 7.0)
+                del c["point_radius_mode"]
+                self.assertEqual(
+                    inputs.point_radius_record(c)["effective_radius_m"], 7.0)
+                del c["point_radius"]
+                self.assertEqual(
+                    inputs.point_radius_record(c)["effective_radius_m"], 2.0)
+
+    def test_point_radius_invalid_and_not_applicable(self):
+        for radius in (0, -1, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                inputs.validate_input(config(point_radius=radius))
+        with self.assertRaises(ValueError):
+            inputs.validate_input(config(point_radius_mode="unknown"))
+        for input_type in ("raster", "gsi", "forest", "text"):
+            c = config(input_type=input_type, text_mode="grid",
+                       point_radius_mode="auto")
+            self.assertFalse(inputs.point_radius_record(c)["applied"])
+            self.assertIsNone(
+                inputs.point_radius_record(c)["effective_radius_m"])
 
     def test_pdal_branch_tags_and_halo(self):
         records = [
@@ -891,6 +1215,54 @@ class GDALInputTests(unittest.TestCase):
     "GDAL/PDAL unavailable",
 )
 class PDALInputTests(unittest.TestCase):
+
+    def test_sparse_point_radius_boundary_and_nodata(self):
+        from osgeo import gdal, osr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            text = root / "sparse.csv"
+            text.write_text(
+                "X,Y,Z\n63.5,10.5,100\n65.5,10.5,200\n65.5,20.5,200\n")
+            las = root / "sparse.las"
+            spec = root / "create.json"
+            spec.write_text(json.dumps({"pipeline": [
+                {"type": "readers.text", "filename": str(text),
+                 "override_srs": "EPSG:6677"},
+                {"type": "writers.las", "filename": str(las),
+                 "minor_version": 4, "dataformat_id": 6},
+            ]}))
+            points.run_process(
+                shutil.which("pdal"), ["pipeline", str(spec)],
+                root / "create.log")
+
+            def sample(paths, x, y):
+                for path in paths:
+                    ds = gdal.Open(path)
+                    gt = ds.GetGeoTransform()
+                    col = int(np.floor((x - gt[0]) / gt[1]))
+                    row = int(np.floor((y - gt[3]) / gt[5]))
+                    if 0 <= col < ds.RasterXSize and 0 <= row < ds.RasterYSize:
+                        return float(ds.ReadAsArray(col, row, 1, 1)[0, 0])
+                self.fail("Sample cell missing from output blocks")
+
+            for src, kind in ((text, "text"), (las, "lidar")):
+                for mode in ("auto", "manual"):
+                    c = config(input_type=kind, text_mode="points",
+                               input_crs="EPSG:6677", lidar_mode="ground_only",
+                               inputs=[str(src)], point_tile_size=64,
+                               point_radius_mode=mode, point_radius=0.5)
+                    prepared, report = inputs.prepare_inputs(
+                        c, root / (kind + "_" + mode), gdal, osr)
+                    self.assertEqual(
+                        report["point_radius"], inputs.point_radius_record(c))
+                    # The first source point is in an adjacent block.
+                    self.assertAlmostEqual(
+                        sample(prepared["inputs"], 64.5, 10.5),
+                        150.0 if mode == "auto" else inputs.NODATA, places=3)
+                    self.assertEqual(
+                        sample(prepared["inputs"], 70.5, 10.5), inputs.NODATA)
+
     def test_classified_las_and_laz_match_and_ignore_canopy(self):
         from osgeo import gdal, osr
 

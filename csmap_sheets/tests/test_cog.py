@@ -155,11 +155,14 @@ class CogIntegrationTests(unittest.TestCase):
             )
             merged = gdal.Open(str(root / "result/cs_relief_merged.tif"))
             self.assertEqual(cog.RasterCount, merged.RasterCount)
-            for band in range(1, cog.RasterCount + 1):
-                np.testing.assert_array_equal(
-                    cog.GetRasterBand(band).ReadAsArray(),
-                    merged.GetRasterBand(band).ReadAsArray(),
-                )
+            try:
+                for band in range(1, cog.RasterCount + 1):
+                    np.testing.assert_array_equal(
+                        cog.GetRasterBand(band).ReadAsArray(),
+                        merged.GetRasterBand(band).ReadAsArray(),
+                    )
+            finally:
+                cog = merged = None
 
     def test_cog_off_by_default(self):
         with tempfile.TemporaryDirectory() as td:

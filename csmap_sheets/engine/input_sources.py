@@ -46,6 +46,7 @@ DEFAULTS = dict(
     text_grid_cell=1.0,
     point_method="idw",
     point_radius=2.0,
+    point_radius_mode="manual",
     lidar_mode="classified",
     ground_classes=[2],
     pdal_path="",
@@ -214,7 +215,48 @@ def _scan_directory(directory, recursive, extensions, feedback=None):
     return sorted(found, key=lambda p: str(p).lower())
 
 
+def point_radius_record(c):
+    """Keep the saved manual value separate from the actual PDAL radius.
+
+    Missing mode is the legacy API/JSON contract (manual, default 2 m).
+    Only LAS/LAZ and irregular text points use this radius.
+    """
+    mode = c.get("point_radius_mode", "manual")
+    if mode not in ("auto", "manual"):
+        raise ValueError("point_radius_mode must be auto or manual")
+    applied = c["input_type"] == "lidar" or (
+        c["input_type"] == "text" and c["text_mode"] == "points"
+    )
+    cell = c.get("cell_size")
+    radius = None
+    if applied:
+        if (isinstance(cell, bool)
+                or not isinstance(cell, (int, float))
+                or not math.isfinite(cell) or cell <= 0):
+            raise ValueError("cell_size must be finite and positive")
+        radius = (cell * math.sqrt(2.0) if mode == "auto"
+                  else c.get("point_radius", 2.0))
+        if (isinstance(radius, bool)
+                or not isinstance(radius, (int, float))
+                or not math.isfinite(radius) or radius <= 0):
+            raise ValueError(
+                "Effective point radius must be finite and positive")
+    return dict(mode=mode, applied=applied, cell_size_m=cell,
+                effective_radius_m=radius)
+
+
+def point_radius_summary(c):
+    record = point_radius_record(c)
+    if not record["applied"]:
+        return "Point DEM radius: not applicable"
+    return (f"Point DEM radius ({record['mode']}): "
+            f"{record['effective_radius_m']:.12g} m "
+            f"(output cell {record['cell_size_m']:.12g} m)")
+
+
 def validate_input(c):
+    if c.get("point_radius_mode", "manual") not in ("auto", "manual"):
+        raise ValueError("point_radius_mode must be auto or manual")
     if c["input_type"] not in EXTENSIONS:
         raise ValueError("input_type: raster, gsi, text, lidar or forest")
     for key in ("recursive", "normalize_rasters"):
@@ -499,9 +541,14 @@ def discover(inputs, base_dir, c, feedback=None):
                 f"入力パス確認: {p}", lambda: os.stat(str(p)).st_mode, feedback
             )
             matches = [p]
-        except FileNotFoundError:
+        except OSError as exc:
+            magic = glob.has_magic(str(p))
+            if not isinstance(exc, FileNotFoundError) and not (
+                magic and getattr(exc, "winerror", None) == 123
+            ):
+                raise
             mode = None
-            if glob.has_magic(str(p)):
+            if magic:
                 matches = [
                     Path(x)
                     for x in _network_call(
@@ -965,7 +1012,8 @@ def prepare_inputs(c, work, gdal, osr, feedback=None):
         and not c["normalize_rasters"]
         and not c["input_crs"]
     ):
-        return c, {"mode": "raster_passthrough"}
+        return c, {"mode": "raster_passthrough",
+                   "point_radius": point_radius_record(c)}
     work = Path(work)
     work.mkdir(parents=True, exist_ok=False)
     report = {
@@ -974,6 +1022,7 @@ def prepare_inputs(c, work, gdal, osr, feedback=None):
         "sources": [],
         "vertical_reference": c["vertical_reference"],
         "vertical_conversion": False,
+        "point_radius": point_radius_record(c),
     }
     reportpath = work / "input_report.json"
 
@@ -995,6 +1044,14 @@ def prepare_inputs(c, work, gdal, osr, feedback=None):
                 from point_inputs import points_to_rasters
             outputs, detail = points_to_rasters(c, work, gdal, osr, feedback)
             report.update(detail)
+            if (not outputs and c["input_type"] == "lidar"
+                    and c["lidar_mode"] == "classified"):
+                codes = ", ".join(str(code) for code in c["ground_classes"])
+                raise ValueError(
+                    "指定した地表面分類コード（%s）で有効なDEMを"
+                    "作成できませんでした。点群の分類と出力範囲を"
+                    "確認してください。" % codes
+                )
         elif c["input_type"] == "forest":
             expanded, archives = expand_sources(c["inputs"], work)
             records = classify_sources(expanded)

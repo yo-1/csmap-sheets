@@ -51,7 +51,7 @@ class ProfileRoundtripTests(unittest.TestCase):
                 for key, value in data["settings"].items():
                     self.assertEqual(second[key], value, key)
                 self.assertEqual(
-                    payload["schema"], "csmap-settings-profile-v6"
+                    payload["schema"], "csmap-settings-profile-v7"
                 )
                 self.assertFalse(
                     set(payload["settings"])
@@ -189,3 +189,25 @@ class ProfileRoundtripTests(unittest.TestCase):
         data["settings"]["nodata_edge_mode"] = "typo"
         with self.assertRaisesRegex(ValueError, "nodata_edge_mode"):
             self.resolve(data)
+
+    def test_point_radius_profile_modes(self):
+        from csmap_sheets.engine.input_sources import point_radius_record
+        current = base_config(input_type="lidar", point_radius_mode="auto",
+                              point_radius=7.0)
+        for data, expected_mode, radius in [
+            ({"cell_size": 2.0}, "manual", 2.0),
+            ({"cell_size": 2.0, "point_radius": 3.0}, "manual", 3.0),
+            ({"cell_size": 2.0, "point_radius_mode": "auto",
+              "point_radius": 7.0}, "auto", 2.0 * 2**0.5),
+            ({"cell_size": 2.0, "point_radius_mode": "manual",
+              "point_radius": 7.0}, "manual", 7.0),
+        ]:
+            with self.subTest(data=data):
+                merged, _ = merge_settings_profile(data, current)
+                self.assertEqual(merged["point_radius_mode"], expected_mode)
+                self.assertAlmostEqual(
+                    point_radius_record(merged)["effective_radius_m"], radius)
+                saved = settings_profile(merged)
+                again, _ = merge_settings_profile(
+                    json.loads(json.dumps(saved)), current)
+                self.assertEqual(saved, settings_profile(again))

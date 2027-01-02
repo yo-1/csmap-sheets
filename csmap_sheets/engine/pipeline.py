@@ -39,6 +39,8 @@ from .input_sources import (
     validate_input,
     discover,
     prepare_inputs,
+    point_radius_record,
+    point_radius_summary,
 )
 
 VERSION = "0.14.0"
@@ -457,7 +459,7 @@ PROFILE_EXCLUDED = frozenset(
         "confirm_elevation_metres",
     }
 )
-PROFILE_SCHEMA = "csmap-settings-profile-v6"
+PROFILE_SCHEMA = "csmap-settings-profile-v7"
 
 
 def configuration_defaults():
@@ -485,6 +487,9 @@ def configuration_defaults():
         # 2026-09-30。VRTは個々の図郭タイルへの参照のため、成果物を
         # 単独で移動・配布する用途にはGeoTIFFの方が扱いやすい）。
         merged_geotiff_enabled=True,
+        # 「かんたん作成」の「まずCS立体図を見たい」用。Falseでは図郭タイルと
+        # 図郭索引を作らず、結合GeoTIFF（とそのVRT）だけを出す。既定は従来どおり。
+        sheets_enabled=True,
         # v0.14.0 (Issue #64): also write a Cloud Optimized GeoTIFF copy
         # of the CS relief mosaic for mobile use (QField etc.). Default
         # off; the source is the always-built cs_relief.vrt, so this does
@@ -542,6 +547,10 @@ def merge_settings_profile(data, current):
             if k not in PROFILE_EXCLUDED and k != "color_model"
         }
     )
+    if "point_radius_mode" not in saved:
+        # Pre-mode profiles must not inherit a new dialog's auto mode.
+        merged["point_radius_mode"] = "manual"
+        merged["point_radius"] = saved.get("point_radius", 2.0)
     return merged, saved
 
 
@@ -673,6 +682,12 @@ def validate_config(c, base_dir, feedback=None):
         )
     if not isinstance(c["merged_geotiff_enabled"], bool):
         raise ValueError("merged_geotiff_enabled must be boolean")
+    if not isinstance(c["sheets_enabled"], bool):
+        raise ValueError("sheets_enabled must be boolean")
+    if not c["sheets_enabled"] and not c["merged_geotiff_enabled"]:
+        raise ValueError(
+            "sheets_enabled=False requires merged_geotiff_enabled=True"
+        )
     if not isinstance(c["cog_enabled"], bool):
         raise ValueError("cog_enabled must be boolean")
     if not isinstance(c["merged_dem_enabled"], bool):
@@ -680,6 +695,7 @@ def validate_config(c, base_dir, feedback=None):
     for key in ("cell_size", "curvature_limit", "slope_max"):
         if not math.isfinite(c[key]) or c[key] <= 0:
             raise ValueError(f"{key} must be finite and positive")
+    point_radius_record(c)
     if c["sigma_unit"] not in SIGMA_UNITS:
         raise ValueError(f"sigma_unit must be one of {SIGMA_UNITS}")
     for key in ("sigma_m", "sigma_px"):
@@ -1439,6 +1455,7 @@ def run(c, feedback=None, profile_warnings=()):
         plugin_version=VERSION,
         algorithm_version=VERSION,
         rendering=rendering,
+        point_radius=point_radius_record(c),
         settings=c,
         sources=records,
         python=sys.version,
@@ -1458,6 +1475,7 @@ def run(c, feedback=None, profile_warnings=()):
 
     save()
     try:
+        report(feedback, point_radius_summary(c), 0)
         manifest["stage"] = "input_conversion"
         save()
         c, input_report = prepare_inputs(c, out / "input", gdal, osr, feedback)
@@ -1515,11 +1533,15 @@ def run(c, feedback=None, profile_warnings=()):
             gt[3],
         )
         # Validate domain and sheet count before materializing a large mosaic.
-        manifest["candidate_sheets"] = sum(
-            1
-            for _ in intersecting_sheets(
-                bounds, c["plane_zone"], c["sheet_level"], c["max_sheets"]
+        manifest["candidate_sheets"] = (
+            sum(
+                1
+                for _ in intersecting_sheets(
+                    bounds, c["plane_zone"], c["sheet_level"], c["max_sheets"]
+                )
             )
+            if c.get("sheets_enabled", True)
+            else 0
         )
         # v0.9.4: CS立体図の計算(render_sheets、最重量の処理)を始める前に、
         # XYZ候補タイル数が上限を超えないか事前検証する（フェイルファスト）。
@@ -1552,16 +1574,44 @@ def run(c, feedback=None, profile_warnings=()):
                 "extent": "aligned input mosaic (not padded CS sheet extent)",
             }
             save()
-        manifest["stage"] = "sheet_streaming"
-        manifest["sheets"] = {}
-        save()
-        cs_mosaic, manifest["sheets"], manifest["valid_relief_pixels"] = (
-            render_sheets(
-                projected_path, out, c, gdal, ogr, osr, feedback,
-                summary=manifest["sheets"],
+        if c.get("sheets_enabled", True):
+            manifest["stage"] = "sheet_streaming"
+            manifest["sheets"] = {}
+            save()
+            cs_mosaic, manifest["sheets"], manifest["valid_relief_pixels"] = (
+                render_sheets(
+                    projected_path, out, c, gdal, ogr, osr, feedback,
+                    summary=manifest["sheets"],
+                )
             )
-        )
-        if c.get("merged_geotiff_enabled", True):
+        else:
+            # 図郭を作らない場合は、投影済みDEMから結合GeoTIFFを直接描く。
+            manifest["stage"] = "merged_geotiff"
+            manifest["sheets"] = {
+                "written": 0,
+                "skipped_empty": 0,
+                "skipped": [],
+                "partial_success": False,
+                "disabled": True,
+            }
+            save()
+            merged_path = out / "cs_relief_merged.tif"
+            manifest["valid_relief_pixels"] = make_relief(
+                projected_path, merged_path, c, gdal, feedback
+            )
+            mosaic = gdal.BuildVRT(
+                str(out / "cs_relief.vrt"), [str(merged_path)], strict=True
+            )
+            if mosaic is None:
+                raise RuntimeError("CS relief VRT build failed")
+            mosaic.FlushCache()
+            mosaic = None
+            cs_mosaic = str(out / "cs_relief.vrt")
+            manifest["cs_merged_geotiff"] = "cs_relief_merged.tif"
+            report(feedback, f"Merged GeoTIFF: {merged_path}")
+        if c.get("sheets_enabled", True) and c.get(
+            "merged_geotiff_enabled", True
+        ):
             check_cancel(feedback)
             manifest["stage"] = "merged_geotiff"
             save()
@@ -1593,7 +1643,7 @@ def run(c, feedback=None, profile_warnings=()):
             merged = None
             manifest["cs_merged_geotiff"] = "cs_relief_merged.tif"
             report(feedback, f"Merged GeoTIFF: {merged_path}")
-        else:
+        elif c.get("sheets_enabled", True):
             manifest["cs_merged_geotiff"] = None
         if c.get("cog_enabled", False):
             check_cancel(feedback)
@@ -1613,7 +1663,11 @@ def run(c, feedback=None, profile_warnings=()):
             )
         manifest["stage"] = "finished"
         manifest["status"] = "completed"
-        manifest["sheet_template"] = "sheets/{sheet_code}.tif"
+        manifest["sheet_template"] = (
+            "sheets/{sheet_code}.tif"
+            if c.get("sheets_enabled", True)
+            else None
+        )
         manifest["cs_mosaic"] = "cs_relief.vrt"
         save()
         report(feedback, f"COMPLETED: {out}", 100)

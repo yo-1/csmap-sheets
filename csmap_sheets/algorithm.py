@@ -25,6 +25,7 @@ from qgis.core import (
     QgsProcessingOutputVectorLayer,
     QgsProcessingOutputFile,
     QgsProcessingContext,
+    QgsProcessingUtils,
     QgsProviderRegistry,
     QgsVariantUtils,
     QgsProcessingOutputFolder,
@@ -129,6 +130,7 @@ PARAMETER_SECTIONS = {
         "GROUND_CLASSES",
         "PDAL",
         "POINT_METHOD",
+        "POINT_RADIUS_MODE",
         "POINT_RADIUS",
         "POINT_TILE",
         "AUTO_LIMIT",
@@ -182,8 +184,8 @@ PARAMETER_SECTIONS = {
         "XYZ_LIMIT",
     ),
     "出力": (
-        "COMPRESSION", "MERGED_GEOTIFF", "MERGED_COG", "MERGED_DEM",
-        "LOAD", "OUTPUT",
+        "COMPRESSION", "SHEETS", "MERGED_GEOTIFF", "MERGED_COG",
+        "MERGED_DEM", "LOAD", "OUTPUT",
     ),
 }
 # 区分名と重なる既存の接頭辞は外す（例：「テキスト：区切り文字」→「【テキスト】区切り文字」）
@@ -282,6 +284,12 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             "MBTiles・GeoPackageへの格納は未対応です（フォルダーXYZのみ）。"
             "\nCopyright (C) 2026 Yoichi Wada. GNU GPL v3.0 only."
         )
+
+    def createCustomParametersWidget(self, parent=None):
+        # Standard dialog, with one compatibility hook for restored parameters.
+        from .profile_widget import RadiusAlgorithmDialog
+
+        return RadiusAlgorithmDialog(self, parent=parent)
 
     def initAlgorithm(self, config=None):
         self.addParameter(
@@ -437,10 +445,21 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
                 defaultValue=0,
             )
         )
+        radius_mode = QgsProcessingParameterEnum(
+            "POINT_RADIUS_MODE",
+            "点群DEMの補間半径の指定方式",
+            ["自動（出力セルサイズ×√2）", "手動"],
+            defaultValue=1,
+        )
+        radius_mode.setMetadata({"widget_wrapper": {
+            "class": ("csmap_sheets.profile_widget."
+                      "PointRadiusModeWidgetWrapper"),
+        }})
+        self.addParameter(radius_mode)
         self.addParameter(
             QgsProcessingParameterNumber(
                 "POINT_RADIUS",
-                "点群DEMの補間半径（m、範囲外は欠測）",
+                "手動時の補間半径（m、半径内に有効点がないセルは欠測）",
                 QgsProcessingParameterNumber.Type.Double,
                 2.0,
                 minValue=0.01,
@@ -873,6 +892,16 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             compression.flags() | Qgis.ProcessingParameterFlag.Advanced
         )
         self.addParameter(compression)
+        sheets = QgsProcessingParameterBoolean(
+            "SHEETS",
+            "図郭ごとのGeoTIFFと図郭索引を作る"
+            "（無効では結合GeoTIFFだけを作る）",
+            True,
+        )
+        sheets.setFlags(
+            sheets.flags() | Qgis.ProcessingParameterFlag.Advanced
+        )
+        self.addParameter(sheets)
         self.addParameter(
             QgsProcessingParameterBoolean(
                 "MERGED_GEOTIFF",
@@ -1318,6 +1347,9 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             point_method=["idw", "mean", "min"][
                 self.parameterAsEnum(parameters, "POINT_METHOD", context)
             ],
+            point_radius_mode=["auto", "manual"][
+                self.parameterAsEnum(parameters, "POINT_RADIUS_MODE", context)
+            ],
             point_radius=self.parameterAsDouble(
                 parameters, "POINT_RADIUS", context
             ),
@@ -1417,6 +1449,9 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             compression=["DEFLATE", "NONE"][
                 self.parameterAsEnum(parameters, "COMPRESSION", context)
             ],
+            sheets_enabled=self.parameterAsBool(
+                parameters, "SHEETS", context
+            ),
             merged_geotiff_enabled=self.parameterAsBool(
                 parameters, "MERGED_GEOTIFF", context
             ),
@@ -1646,7 +1681,11 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
         outputs = {
             "OUTPUT": str(self.result_dir),
             "CS_IMAGE": str(self.result_dir / "cs_relief.vrt"),
-            "SHEET_INDEX": str(self.result_dir / "sheet_index.gpkg"),
+            "SHEET_INDEX": (
+                str(self.result_dir / "sheet_index.gpkg")
+                if self.settings.get("sheets_enabled", True)
+                else ""
+            ),
             "MANIFEST": str(self.result_dir / "run.json"),
         }
         outputs["INPUT_WORK"] = (
@@ -1675,12 +1714,13 @@ class CSMapAlgorithm(QgsProcessingAlgorithm):
             else ""
         )
         if self.load_outputs and context.project() is not None:
-            for key, label in [
-                ("CS_IMAGE", "CS方式立体図"),
-                ("SHEET_INDEX", "CS出力図郭"),
-            ]:
+            hints = QgsProcessingUtils.LayerHint
+            load_items = [("CS_IMAGE", "CS方式立体図", hints.Raster)]
+            if self.settings.get("sheets_enabled", True):
+                load_items.append(("SHEET_INDEX", "CS出力図郭", hints.Vector))
+            for key, label, hint in load_items:
                 details = QgsProcessingContext.LayerDetails(
-                    label, context.project(), key
+                    label, context.project(), key, hint
                 )
                 context.addLayerToLoadOnCompletion(outputs[key], details)
                 if key == "SHEET_INDEX":

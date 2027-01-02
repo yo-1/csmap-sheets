@@ -12,6 +12,66 @@ except ImportError:
 
 @unittest.skipUnless(AVAILABLE, "QGIS is not installed")
 class QgisTests(unittest.TestCase):
+    def test_easy_wizard_output_cell_and_point_radius(self):
+        from csmap_sheets.easy_wizard import EasyWizard
+        from csmap_sheets.easy_params import build_parameters
+
+        wizard = EasyWizard()
+        page = wizard.input_page
+        page.initializePage()
+        page.resolution_spin.setValue(1.0)
+        self.assertEqual(page.output_resolution(), 1.0)
+        page.output_override.setChecked(True)
+        page.output_resolution_spin.setValue(2.0)
+        self.assertEqual(page.output_resolution(), 2.0)
+        page.resolution_spin.setValue(0.5)
+        self.assertEqual(page.output_resolution(), 2.0)
+        page.output_override.setChecked(False)
+        self.assertEqual(page.output_resolution(), 0.5)
+        wizard.purpose_page.format_buttons["lidar"].setChecked(True)
+        page.initializePage()
+        self.assertEqual(page.resolution_label.text(), "出力の画素の大きさ")
+        self.assertTrue(page.output_override.isHidden())
+        page.resolution_spin.setValue(1.0)
+        summary = wizard.confirm_page._summary_text()
+        self.assertIn("1.414m", summary)
+        self.assertNotIn("入力解像度", summary)
+        selected = wizard.selection()
+        selected.update(input_folder="/data/points", output_folder="/out",
+                        metres_confirmed=True)
+        self.assertEqual(build_parameters(selected)["CELL"], 1.0)
+        self.assertEqual(build_parameters(selected)["POINT_RADIUS_MODE"], 0)
+        wizard.close()
+
+    def test_easy_wizard_raster_crs_guidance_and_safe_stop(self):
+        from csmap_sheets.easy_wizard import EasyWizard
+
+        wizard = EasyWizard()
+        wizard.purpose_page.format_buttons["raster"].setChecked(True)
+        wizard.input_page.initializePage()
+        wizard.input_page.resolution_spin.setValue(1.0)
+        page = wizard.confirm_page
+        page.zone_combo.setCurrentIndex(9)
+        page.metres_check.setChecked(True)
+        for state, expected in (
+            ("missing", "Assign projection"),
+            ("mixed", "同じ座標系のラスタを別フォルダー"),
+            ("unreadable", "QGISで開けるか"),
+        ):
+            with self.subTest(state=state):
+                page.probe = {
+                    "file_count": 1, "embedded_input_crs": False,
+                    "raster_crs_state": state,
+                }
+                self.assertFalse(page.isComplete())
+                summary = page._summary_text()
+                self.assertIn(expected, summary)
+                self.assertIn("出力座標系の変更では解消しません", summary)
+                self.assertNotIn("戻って入力データの座標系を指定", summary)
+        page.probe = {"file_count": 1, "embedded_input_crs": True}
+        self.assertTrue(page.isComplete())
+        wizard.close()
+
     def test_profile_widget_confirms_normalized_path_and_cancellation(self):
         import tempfile
         from pathlib import Path
@@ -61,6 +121,46 @@ class QgisTests(unittest.TestCase):
             wrapper.setValue("")
             self.assertIsNone(wrapper.value())
 
+    def test_point_radius_new_dialog_vs_legacy_api(self):
+        from csmap_sheets.algorithm import CSMapAlgorithm
+
+        alg = CSMapAlgorithm()
+        alg.initAlgorithm()
+        context = QgsProcessingContext()
+        self.assertEqual(
+            alg.parameterAsEnum({}, "POINT_RADIUS_MODE", context), 1)
+        dialog = alg.createCustomParametersWidget()
+        wrappers = dialog.mainWidget().wrappers
+        mode = wrappers["POINT_RADIUS_MODE"]
+        self.assertEqual(mode.value(), 0)
+        dialog.setParameters(
+            {"INPUT_TYPE": 3, "CELL": 5.0, "POINT_RADIUS_MODE": 0})
+        mode._refresh_radius()
+        self.assertIn("7.07107", mode.label.text())
+        wrappers["PROFILE"].setParameterValue(2, context)
+        mode._refresh_radius()
+        self.assertIn("2.82843", mode.label.text())
+        # Legacy history must not inherit the fresh dialog's auto mode.
+        dialog.setParameters({"POINT_RADIUS": 3.5})
+        mode._refresh_radius()
+        self.assertIn("手動 3.5 m", mode.label.text())
+        self.assertEqual(mode.value(), 1)
+        import tempfile
+        from pathlib import Path
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            path.write_text(json.dumps(
+                {"cell_size": 5.0, "point_radius_mode": "auto"}))
+            dialog.setParameters({"PROFILE": 4, "PROFILE_FILE": str(path),
+                                  "POINT_RADIUS_MODE": 1})
+            mode._refresh_radius()
+            self.assertIn("自動 7.07107 m", mode.label.text())
+            path.write_text(json.dumps({"point_radius": 4.0}))
+            mode._refresh_radius()
+            self.assertIn("手動 4 m", mode.label.text())
+        dialog.close()
+
     def test_sheet_index_style_on_first_and_repeated_load(self):
         import tempfile
         from pathlib import Path
@@ -89,6 +189,39 @@ class QgisTests(unittest.TestCase):
                     symbol_layer.strokeStyle(), Qt.PenStyle.SolidLine
                 )
                 loaded = None
+
+    def test_processing_output_layer_type_hints(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from qgis.core import QgsProject, QgsProcessingUtils
+        from csmap_sheets.algorithm import CSMapAlgorithm
+
+        with TemporaryDirectory() as tmp:
+            alg = CSMapAlgorithm()
+            alg.initAlgorithm()
+            alg.result_dir = Path(tmp)
+            alg.load_outputs = True
+            alg.settings = dict(
+                xyz_enabled=False, merged_geotiff_enabled=False,
+                merged_dem_enabled=False,
+            )
+            project = QgsProject()
+            context = QgsProcessingContext()
+            context.setProject(project)
+            with patch("csmap_sheets.engine.pipeline.run"):
+                outputs = alg.processAlgorithm(
+                    {}, context, QgsProcessingFeedback()
+                )
+            for name, hint in (
+                ("CS_IMAGE", QgsProcessingUtils.LayerHint.Raster),
+                ("SHEET_INDEX", QgsProcessingUtils.LayerHint.Vector),
+            ):
+                with self.subTest(name=name):
+                    details = context.layerToLoadOnCompletionDetails(
+                        outputs[name]
+                    )
+                    self.assertEqual(details.layerTypeHint, hint)
 
     def test_processing_index_style_overrides_configured_polygon_fill(self):
         import tempfile

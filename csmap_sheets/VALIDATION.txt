@@ -986,7 +986,6 @@ v0.12.2 公開整合記録（2026-10-17 05:11 JST）
 - unittest（GDAL 3.8.4 / NumPy 1.26.4 / SciPy 1.13.1）：215件、成功206、スキップ9、失敗0。図郭ごとのGDAL描画と一括描画の比較（test_sheet_seams_gdal）は実行・成功。
 - 参考：QGIS 3.34.4（対応範囲3.44未満）では、QGIS APIテスト9件がv0.12.4と同じくQgis.ProcessingParameterFlag未定義でエラー。v0.12.4でも同じ9件のため統合による退行ではない。QGIS 3.44での実行はこの環境では未実施。
 - 未確認：Windows/QGIS 3.44の実機（方式選択の画面表示・実DEM出力、方式とマージ済み標高DEMを含むv5プロファイルの保存・再読込、旧プロファイルの警告表示）、QGIS 3.44でのQGIS APIテスト、PSS/FME実出力との比較。
-=======
 2026-10-21 — v0.12.5 Python 3.11構文互換のホットフィックス準備
 - 基準はv0.12.4タグ2f8951ba561663c58b98a90ed4a6177959c4dbd3。
 - 4ファイルのf文字列を構文互換の書き方に置換。出力文字列・計算・既定値は維持。
@@ -1063,3 +1062,26 @@ v0.12.2 公開整合記録（2026-10-17 05:11 JST）
 - Flake8/Bandit指摘0、compileall成功。Drive元ZIP未取得、入力は
   報告の幾何条件から再構成し原本一致とはしない。Windows3.44.13正式受入は未実施。
 - 詳細: docs/validation/codex-to-gpt_20261024_CSMapSheets_T3細片マスク修正_報告.md。
+
+2026-12-28 補間半径 auto/manual 改修（未リリース）
+Linux QGIS 3.40.6 / GDAL 3.10.3 / Python 3.13.5 / NumPy 2.2.4 / SciPy 1.15.3。standalone offscreen全256件：253成功、3スキップ、失敗0。新規通常ダイアログ、旧履歴、外部プロファイルの実効値、旧JSONとPDAL writer/halo設定を確認。スキップ：PDAL実点群2件、WEBPドライバなし分岐1件。3.44 Windows、Qt6、実PDAL、QFieldは未確認。
+2026-12-27 「かんたん作成」ウィザード試作（feat/easy-wizard、未公開）
+- メニュー「CS Map Sheets＞かんたん作成」から、目的・入力形式・フォルダー・
+  解像度・色調を聞き、確認画面で判定座標系・解像度・標高範囲・件数を表示。
+  本体アルゴリズムを標準設定（σ3m、Horn法、欠測標準、結果読込み）で実行。
+- 「まず見る」は図郭を作らず結合GeoTIFFのみ（sheets_enabled=False、既定は従来どおり）。
+- Linux QGIS 3.44.14（conda、offscreen）で合成DEM（1m、第IX系）を通し、
+  まず見る／図郭の両目的でcompleted、run.jsonの固定値を確認。
+  スクリーンショット: docs/validation/easy-wizard-20261227/。
+- 全テスト264件中260成功、4スキップ（SciPy参照3件、WEBP欠如分岐1件）、失敗0。
+  flake8 --select=F 0件、Bandit全深刻度0件（変更・新規ファイル）。
+- Windows実機、実データ（地理院DEM・県DEM・LAS・LEM・標高テキスト）、
+  Qt6環境は未確認。公開・マージ・版上げは未実施。
+
+2026-12-31 統合候補（#89→#88、公開前）
+- 既定出力セル＝指定入力セル（0.5m、1m、2m等）。任意変更可。
+  LAS/LAZは入力セルなし、出力DEMセルを直接指定。新規は半径自動。
+- Linux QGIS 3.40.6 / GDAL 3.10.3 の正式ランナー273件実行：
+  270成功、3スキップ、失敗0。ウィザードの合成DEM通し試験も
+  「まず見る」「図郭」の両方でcompleted。
+- Windows、実PDAL、QField、Qt6、実データ5形式は未確認。
