@@ -9,7 +9,9 @@ Copyright (C) 2026 Yoichi Wada. GPL-3.0-only.
 import math
 
 from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtGui import QCursor
 from qgis.PyQt.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -179,6 +181,14 @@ class _InputPage(QWizardPage):
             "CRSのない点群だけ入力EPSGを指定（例：32654）"
         )
         layout.addWidget(self.las_crs)
+        self.las_probe_note = QLabel(
+            "次へ進むと点群の座標系を確認します。Windowsの日本語パス等"
+            "では一時コピーを作るため、最大1ファイル分の空き容量と"
+            "時間が必要です。確認が終わるまでお待ちください。", self
+        )
+        self.las_probe_note.setWordWrap(True)
+        self.las_probe_note.hide()
+        layout.addWidget(self.las_probe_note)
         self.input_error = QLabel(self)
         self.input_error.setWordWrap(True)
         layout.addWidget(self.input_error)
@@ -231,6 +241,7 @@ class _InputPage(QWizardPage):
         self.output_resolution_spin.setVisible(not point)
         self.crs_box.setVisible(fmt in ("text", "forest"))
         self.las_crs.setVisible(point)
+        self.las_probe_note.setVisible(point)
         self.input_error.clear()
 
     def validatePage(self):
@@ -241,12 +252,16 @@ class _InputPage(QWizardPage):
             )
             return False
         fmt = self.wizard_ref.selected_format()
-        self.probe = probe_input(
-            fmt, self.folder_edit.text().strip(),
-            zone=(self.zone_combo.currentData()
-                  if fmt in ("text", "forest") else None),
-            datum=self.datum_combo.currentData(),
-        )
+        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        try:
+            self.probe = probe_input(
+                fmt, self.folder_edit.text().strip(),
+                zone=(self.zone_combo.currentData()
+                      if fmt in ("text", "forest") else None),
+                datum=self.datum_combo.currentData(),
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
         if not self.probe.get("file_count"):
             QMessageBox.warning(
                 self, "かんたん作成",
@@ -288,12 +303,21 @@ class _InputPage(QWizardPage):
                         "同一の座標系の点群に分けてください。"
                     )
                 elif state == "read_error":
-                    message = (
-                        "PDALで点群を読み取れません。PDALの導入、"
-                        "ファイルの読み取り権限、一時フォルダーを確認してください。"
-                        "日本語パスが原因の場合は英数字のみの場所に"
-                        "入力のコピーを置いて再選択してください。"
-                    )
+                    if self.probe.get("las_crs_error") == "no_space":
+                        message = (
+                            "一時フォルダーの空き容量が不足しています。"
+                            "TEMP/TMPの空き容量を確認してください。"
+                            "日本語パス等の点群の確認には最大1ファイル分の"
+                            "追加空き容量が必要です。"
+                        )
+                    else:
+                        message = (
+                            "PDALで点群を読み取れません。PDALの導入、"
+                            "読み取り権限、一時フォルダーの権限と"
+                            "空き容量を確認してください。"
+                            "日本語パスが原因の場合は英数字のみの場所に"
+                            "入力のコピーを置いて再選択してください。"
+                        )
                 else:
                     message = (
                         "点群の入力座標系を判定できません。"

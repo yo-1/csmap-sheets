@@ -341,6 +341,31 @@ class EasyProbeTests(unittest.TestCase):
             self.assertEqual(result["las_crs_state"], "read_error")
             self.assertIn("TEMP/TMP", result["warnings"][0])
 
+    def test_las_probe_distinguishes_disk_full_from_other_errors(self):
+        import errno
+        try:
+            from osgeo import osr  # noqa: F401
+        except ImportError:
+            self.skipTest("GDAL is not installed")
+        from csmap_sheets.easy_probe import _probe_las_crs
+
+        module = "csmap_sheets.engine.point_inputs"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "normal.las"
+            path.write_bytes(b"test")
+            for error, expected in (
+                (OSError(errno.ENOSPC, "no space"), "no_space"),
+                (OSError(errno.EACCES, "denied"), None),
+            ):
+                with self.subTest(error=error):
+                    result = {}
+                    with patch(module + ".executable", return_value="pdal"):
+                        with patch(module + ".stage_unicode_source",
+                                   side_effect=error):
+                            _probe_las_crs([path], result)
+                    self.assertEqual(result["las_crs_state"], "read_error")
+                    self.assertEqual(result.get("las_crs_error"), expected)
+
     def test_text_probe_samples_elevation(self):
         try:
             from osgeo import osr  # noqa: F401

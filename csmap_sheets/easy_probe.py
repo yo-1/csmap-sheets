@@ -7,6 +7,7 @@ None（画面では「未確認」）として正直に返す。重い全件走�
 Copyright (C) 2026 Yoichi Wada. GPL-3.0-only.
 """
 
+import errno
 import math
 import os
 import re
@@ -293,6 +294,13 @@ def _las_elevation_range(files, result):
         result["elevation_note"] = "LASヘッダーの全点範囲（樹木・建物を含む）"
 
 
+def _is_disk_full_error(exc):
+    return isinstance(exc, OSError) and (
+        exc.errno == errno.ENOSPC
+        or getattr(exc, "winerror", None) in (39, 112)
+    )
+
+
 def _las_probe_workspace(path):
     """Use an ASCII staging path when the source needs a PDAL alias.
 
@@ -310,6 +318,7 @@ def _las_probe_workspace(path):
         if root:
             candidates.append(Path(root) / "Temp")
     seen = set()
+    disk_full = None
     for candidate in candidates:
         if not candidate:
             continue
@@ -319,8 +328,14 @@ def _las_probe_workspace(path):
                 continue
             seen.add(root)
             return TemporaryDirectory(prefix="csmap_las_", dir=str(root))
-        except OSError:
+        except OSError as exc:
+            if _is_disk_full_error(exc):
+                disk_full = exc
             continue
+    if disk_full is not None:
+        raise OSError(
+            errno.ENOSPC, "一時フォルダー（TEMP/TMP）の空き容量不足"
+        ) from disk_full
     raise ValueError(
         "点群の日本語パスを回避する英数字のみの一時フォルダーを"
         "確保できません。点群のコピーを英数字のみのパスに置くか、"
@@ -336,6 +351,7 @@ def _probe_las_crs(files, result):
     )
 
     result["las_crs_state"] = "unknown"
+    result.pop("las_crs_error", None)
     known = []
     missing = 0
     try:
@@ -361,6 +377,8 @@ def _probe_las_crs(files, result):
                 known.append(srs)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         result["las_crs_state"] = "read_error"
+        if _is_disk_full_error(exc):
+            result["las_crs_error"] = "no_space"
         result.setdefault("warnings", []).append(
             "PDALによる点群の読み取りに失敗しました: %s" % exc
         )
